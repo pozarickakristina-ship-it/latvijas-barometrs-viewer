@@ -1,0 +1,8 @@
+.streamlit/secrets.toml
+__pycache__/
+.pytest_cache/
+*.xlsx
+*.sav
+*.zsav
+*.html
+.env
