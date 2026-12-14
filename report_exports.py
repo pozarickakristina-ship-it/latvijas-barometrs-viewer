@@ -2,29 +2,16 @@
 from io import BytesIO
 import math
 import re
-import unicodedata
+from trend_display import METHODS, answer_color, months
 import xlsxwriter
-from frozen_content import snapshot_exports
 
 SOURCE_NOTE = 'Datu avots: SKDS veiktas aptaujas'
 FONT = {'name': 'Arial', 'size': 12, 'color': '#000000'}
-METHODS = {'WEB': 'Interneta aptauja', 'PAPI': 'Tiešās intervijas'}
-PALETTE = ['#65B7A8', '#AED9CD', '#D7DEE6', '#EDB9C0', '#D98494', '#B9BDC4']
-
 def ordinal(period):
     match = re.fullmatch(r'(\d{2})(?:[–-](\d{2}))?\.(\d{4})', period)
     if not match or not 1 <= int(match[2] or match[1]) <= 12:
         raise ValueError('Neatpazīts periods.')
     return int(match[3])*12 + int(match[2] or match[1])
-
-def color_for(answer, position):
-    text = ''.join(c for c in unicodedata.normalize('NFKD', answer.lower()) if not unicodedata.combining(c))
-    if any(s in text for s in ('gruti', 'nezinu', 'nav atbildes')): return '#B9BDC4'
-    if any(s in text for s in ('nepareiz', 'paslikt', 'neapmier', 'slikt')):
-        return '#EDB9C0' if any(s in text for s in ('nedaudz', 'drizak')) else '#D98494'
-    if any(s in text for s in ('pareiz', 'uzlab', 'apmier', 'lab')):
-        return '#AED9CD' if any(s in text for s in ('nedaudz', 'drizak')) else '#65B7A8'
-    return PALETTE[position % len(PALETTE)]
 
 def matrix(item):
     rows = item['data']
@@ -38,19 +25,14 @@ def matrix(item):
         if r['value'] is not None and (isinstance(r['value'], bool) or not isinstance(r['value'], (int,float)) or not math.isfinite(r['value'])):
             raise ValueError('Nederīga grafika vērtība.')
     if item.get('trend') and not item.get('compare'):
-        present = set(map(ordinal, periods))
-        for p in range(min(present), max(present)+1):
-            if p not in present:
-                year,month = divmod(p-1, 12)
-                periods.append(f'{month+1:02d}.{year:04d}')
-        periods.sort(key=ordinal)
+        periods = months(rows)
     custom = item.get('colors', {})
     if item.get('index'):
         if len(answers) != 1: raise ValueError('Indeksa grafikā ir vairāki rādītāji.')
         lookup = {(r['period'],r['source']):r['value'] for r in rows}
-        return periods, [METHODS.get(s,s) for s in sources], [[lookup.get((p,s)) for s in sources] for p in periods], [custom.get(s, '#3267A8' if s=='WEB' else '#9061A6') for s in sources]
+        return periods, (['Indekss'] if len(sources)==1 else [METHODS.get(s,s) for s in sources]), [[lookup.get((p,s)) for s in sources] for p in periods], [custom.get(s, '#3267A8' if s=='WEB' else '#9061A6') for s in sources]
     if len(sources) != 1: raise ValueError('Procentu grafikam vajadzīga viena metode.')
-    colors = [custom.get(a, color_for(a,i)) for i,a in enumerate(answers)]
+    colors = [custom.get(a, answer_color(a)) for a in answers]
     lookup = {(r['period'],r['answer']):r['value'] for r in rows}
     if not item.get('trend') and not item.get('compare'):
         if len(periods) != 1: raise ValueError('Sadalījumam vajadzīgs viens periods.')
@@ -58,11 +40,27 @@ def matrix(item):
     return periods, answers, [[lookup.get((p,a)) for a in answers] for p in periods], colors
 
 def frozen_excel(body, positions=None):
+    from frozen_content import snapshot_exports
     payload = snapshot_exports(body)
     entries = payload['items']
     selected = list(range(len(entries))) if positions is None else list(positions)
     if not selected or any(type(i)!=int or not 0<=i<len(entries) for i in selected):
         raise ValueError('Izvēlieties pieejamu grafiku.')
+    return workbook([entries[i] for i in selected])
+
+
+def workbook(items):
+    selected = []
+    for item in items:
+        sources = list(dict.fromkeys(r['source'] for r in item['data']))
+        if not item.get('index') and len(sources)>1:
+            for source in sources:
+                rows = [r for r in item['data'] if r['source']==source]
+                if any(r['value'] is not None for r in rows):
+                    selected.append(dict(item,data=rows,title=item['title']+' · '+METHODS.get(source,source)))
+        elif any(r['value'] is not None for r in item['data']):
+            selected.append(item)
+    if not selected: raise ValueError('Atlasītajiem grafikiem nav datu.')
     stream = BytesIO()
     with xlsxwriter.Workbook(stream, {'in_memory': True, 'strings_to_formulas': False, 'strings_to_urls': False}) as book:
         book.formats[0].set_font_name('Arial')
@@ -75,8 +73,7 @@ def frozen_excel(body, positions=None):
         data.set_column(0,0,44); data.set_column(1,30,22)
         data.write(0,0,SOURCE_NOTE,note_fmt)
         cursor=2
-        for sheet,position in zip(sheets,selected):
-            item = entries[position]
+        for sheet,item in zip(sheets,selected):
             cats,names,values,colors = matrix(item)
             data.write(cursor,0,item['title'],title_fmt); cursor+=1
             data.write_row(cursor,0,['Periods / atbilde']+names,head_fmt)
@@ -93,24 +90,30 @@ def frozen_excel(body, positions=None):
                 cursor+=1
             index=bool(item.get('index')); trend=bool(item.get('trend') or item.get('compare'))
             donut=not index and not trend and item.get('donut',False)
-            chart=book.add_chart({'type':'line' if index else 'doughnut' if donut else 'column' if trend else 'bar', **({'subtype':'stacked'} if trend and not index else {})})
+            stacked=trend and not index and not item.get('compare')
+            line=index and trend and not item.get('compare')
+            kind='line' if line else 'doughnut' if donut else 'column' if trend or index else 'bar'
+            chart=book.add_chart({'type':kind, **({'subtype':'stacked'} if stacked else {})})
             step=item.get('label_step',1)
             if step not in (1,2,3,4,5): step=1
             actual=[i for i,row in enumerate(values) if any(v is not None for v in row)]
             visible=set(actual[::-1][::step])
-            for j,name in enumerate(names):
+            # Excel stacks from the bottom. Keep the report's first answer on top.
+            order=range(len(names)-1,-1,-1) if stacked else range(len(names))
+            for j in order:
+                name=names[j]
                 color=colors[j % len(colors)]
                 labels={'value':True,'num_format':'0','font':FONT}
                 if trend:
-                    labels['custom']=[{} if i in visible and row[j] is not None else {'delete':True} for i,row in enumerate(values)]
+                    labels['custom']=[{} if (index or i in visible) and row[j] is not None and (not stacked or row[j]!=0) else {'delete':True} for i,row in enumerate(values)]
                 if donut: labels.update(category=True,separator='\n',position='best_fit',leader_lines=True)
-                elif index: labels['position']='above'
-                else: labels['position']='center' if trend else 'outside_end'
+                elif line: labels['position']='above'
+                else: labels['position']='center' if stacked else 'outside_end'
                 series={'name':name,'categories':['dati',first,0,last,0], 'values':['dati',first,j+1,last,j+1], 'data_labels':labels}
-                if index:
+                if line:
                     series.update(line={'color':color,'width':2},marker={'type':'circle','size':5,'border':{'color':color},'fill':{'color':color}})
-                elif trend:
-                    series.update(fill={'color':color},border={'none':True},gap=40)
+                elif trend or index:
+                    series.update(fill={'color':color},border={'none':True},gap=6 if stacked else 40)
                 else:
                     series['points']=[{'fill':{'color':c},'border':{'none':True}} for c in colors]
                 chart.add_series(series)
@@ -118,11 +121,10 @@ def frozen_excel(body, positions=None):
             chart.set_plotarea({'border':{'none':True}})
             chart.set_title({'name':item['title'],'name_font':dict(FONT,size=15)})
             chart.show_blanks_as('gap')
-            if donut or not trend and not index: chart.set_legend({'none':True})
-            else: chart.set_legend({'position':'right','font':dict(FONT,size=11)})
+            chart.set_legend({'position':'right','font':dict(FONT,size=11)})
             if donut: chart.set_hole_size(55)
             else:
-                chart.set_x_axis({'num_font':dict(FONT,size=11),'major_gridlines':{'visible':False}})
+                chart.set_x_axis({'num_font':dict(FONT,size=11,rotation=-90 if len(cats)>6 and trend else 0),'label_position':'low','major_gridlines':{'visible':False}})
                 chart.set_y_axis({'num_font':dict(FONT,size=11),'major_gridlines':{'visible':True,'line':{'color':'#E6ECF2'}}, **({'min':0,'max':100} if trend and not index else {})})
             chart.set_size({'width':max(1000,min(2400,len(cats)*46)) if trend or index else 1000,'height':580})
             sheet.hide_gridlines(2);sheet.set_column(0,15,12)

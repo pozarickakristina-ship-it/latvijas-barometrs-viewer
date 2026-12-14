@@ -1,0 +1,177 @@
+"""Presentation of frozen monthly aggregates. No database or project dependencies."""
+import base64
+from decimal import Decimal, ROUND_HALF_UP
+from html import escape
+import math
+import re
+import unicodedata
+
+METHODS = {'WEB':'Interneta aptauja', 'PAPI':'Tiešās intervijas'}
+LINES = {'WEB':'#3267A8', 'PAPI':'#9061A6'}
+PASTEL = {'#087F73':'#65B7A8', '#58A494':'#AED9CD', '#BAC3CF':'#D7DEE6',
+          '#D17F8A':'#EDB9C0', '#B84457':'#D98494', '#969BA3':'#B9BDC4'}
+
+
+def answer_color(answer):
+    s = ''.join(c for c in unicodedata.normalize('NFD',answer.casefold()) if not unicodedata.combining(c))
+    if any(w in s for w in ('gruti','nezinu','nav atbildes')): return '#B9BDC4'
+    if any(w in s for w in ('viduvej','nemain','nebus main','neitral','ne pozitiv')): return '#D7DEE6'
+    soft = 'nedaudz' in s or 'drizak' in s
+    if any(w in s for w in ('nepareiz','neapmier','negativ','slikt','paslikt')):
+        return '#EDB9C0' if soft else '#D98494'
+    if any(w in s for w in ('pareiz','apmier','pozitiv','lab','uzlab')):
+        return '#AED9CD' if soft else '#65B7A8'
+    return '#A0B1C6'
+
+
+def color(key, custom, index=False):
+    default = LINES.get(key,'#3267A8') if index else answer_color(key)
+    value = custom.get(key,default)
+    return value if isinstance(value,str) and re.fullmatch('#[0-9a-fA-F]{6}',value) else default
+
+
+def legend(names, colors):
+    # Sibling of the scroller: always visible, even at the newest end of a long series.
+    return ('<div class="trend-legend" style="display:grid;gap:4px;padding:4px 0;font:14px/1.35 Arial;color:#34435A">' +
+            ''.join('<div style="display:flex;align-items:center;gap:8px"><span style="flex:none;width:12px;'
+                    'height:12px;border-radius:3px;background:'+c+'"></span>'+escape(name)+'</div>'
+                    for name,c in zip(names,colors))+'</div>')
+
+
+def _period(p):
+    m = re.fullmatch(r'(\d{2})(?:[–-](\d{2}))?\.(\d{4})',p)
+    if not m or not 1<=int(m[1])<=int(m[2] or m[1])<=12: raise ValueError('Nederīgs periods.')
+    return int(m[3])*12+int(m[2] or m[1])-1
+
+
+def months(rows):
+    actual = {r['period'] for r in rows}
+    keys = sorted(actual,key=lambda p:(_period(p),p))
+    covered = set()
+    for p in keys:
+        if len(p)>7:
+            covered.update(range(_period(p)-int(p[3:5])+int(p[:2]),_period(p)))
+    found = set(map(_period,keys))
+    if max(found)-min(found)>2400: raise ValueError('Pārāk garš periods.')
+    for k in range(min(found),max(found)+1):
+        if k not in found and k not in covered:
+            keys.append(f'{k%12+1:02d}.{k//12:04d}')
+    return sorted(keys,key=_period)
+
+
+def _number(value):
+    return int(Decimal(str(value)).quantize(Decimal('1'),rounding=ROUND_HALF_UP))
+
+
+def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, paired=False):
+    sources = list(dict.fromkeys(r['source'] for r in rows))
+    answers = list(dict.fromkeys(r['answer'] for r in rows))
+    series = sources if index else answers
+    palette = {s:color(s,colors or {},index) for s in series}
+    periods = months(rows)
+    lookup = {(r['source'],r['period'],r['answer']):r['value'] for r in rows}
+    if len(lookup)!=len(rows): raise ValueError('Grafika datos ir dublikāti.')
+    def values(s,p):
+        nums = [lookup.get((s,p,a)) for a in answers]
+        if any(v is None or not math.isfinite(v) for v in nums): return None
+        if not index and (min(nums)<0 or not 99.5<=sum(nums)<=100.5): return None
+        return nums
+    matrix = {s:[values(s,p) for p in periods] for s in sources}
+    missing = [all(matrix[s][i] is None for s in sources) for i in range(len(periods))]
+    vertical = len(periods)>6 or any(len(p)>7 for p in periods) or any(missing)
+    # A missing month uses a thin, labelled slot, never a zero-valued observation.
+    regular = max(34 if vertical else 73,(440-21*sum(missing))/max(1,missing.count(False)))
+    sizes = [21 if gap else regular for gap in missing]
+    x = 40
+    centers = []
+    for width in sizes:
+        centers.append(x+width/2)
+        x += width
+    right = x
+    w = round(right+12)
+    levels = len(sources) if not index or paired else 1
+    h = height*levels + 26*(levels-1)
+    top = 27 if levels>1 else 17
+    bottom = top+h
+    total = bottom+(95 if vertical and any(len(p)>7 for p in periods) else 69 if vertical else 32)
+    svg = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{total}" viewBox="0 0 {w} {total}" font-family="Arial" font-size="12" fill="#43556C">']
+    def text(x,y,label,ink='#43556C',size=12,anchor='middle',rotate=False,bold=False):
+        transform = f' transform="rotate(-90 {x:.2f} {y:.2f})"' if rotate else ''
+        weight = ' font-weight="bold"' if bold else ''
+        svg.append(f'<text x="{x:.2f}" y="{y:.2f}" text-anchor="{anchor}" font-size="{size}" fill="{ink}"{transform}{weight}>{escape(str(label))}</text>')
+    def line(x1,y1,x2,y2,stroke='#E6ECF2',width=1):
+        svg.append(f'<line x1="{x1:.2f}" y1="{y1:.2f}" x2="{x2:.2f}" y2="{y2:.2f}" stroke="{stroke}" stroke-width="{width}"/>')
+    def rect(x,y,width,height,fill):
+        svg.append(f'<rect x="{x:.2f}" y="{y:.2f}" width="{width:.2f}" height="{height:.2f}" fill="{fill}"/>')
+    def gap(x,y,extent):
+        rect(x-9,y,18,extent,'#E1E6EC')
+        text(x+4,y+extent/2,'Nav datu','#506077',11,rotate=True)
+    for i,(p,x) in enumerate(zip(periods,centers)):
+        if vertical: text(x+4,bottom+7,p,size=11,anchor='end',rotate=True)
+        else: text(x,bottom+18,p,size=11)
+    if index:
+        nums = [v[0] for data in matrix.values() for v in data if v]
+        if not nums: raise ValueError('Indeksam nav datu.')
+        padding = max(2,(max(nums)-min(nums))*.16)
+        lo,hi = math.floor(min(nums)-padding),math.ceil(max(nums)+padding)
+        def y(v): return top+h*(hi-v)/(hi-lo)
+        for tick in sorted({_number(lo+(hi-lo)*i/5) for i in range(6)}):
+            line(40,y(tick),right,y(tick))
+            text(33,y(tick)+4,tick,anchor='end')
+        for i,x in enumerate(centers):
+            if missing[i]: gap(x,top,h)
+        for s in sources:
+            prev=None
+            for i,(x,v) in enumerate(zip(centers,matrix[s])):
+                if not v:
+                    prev=None
+                    continue
+                pos=y(v[0])
+                if prev: line(*prev,x,pos,palette[s],2.5)
+                svg.append(f'<circle cx="{x:.2f}" cy="{pos:.2f}" r="3.3" fill="{palette[s]}"/>')
+                prev=(x,pos)
+        for i,x in enumerate(centers):
+            at_x=sorted((matrix[s][i][0],s) for s in sources if matrix[s][i])
+            for j,(value,s) in enumerate(at_x):
+                text(x,y(value)+(17 if len(at_x)>1 and j==0 else -9),_number(value),palette[s],13)
+    else:
+        for j,s in enumerate(sources):
+            start=top+j*(height+26)
+            if len(sources)>1: text(40,start-8,METHODS.get(s,s),anchor='start',bold=True)
+            for tick in range(0,101,25):
+                pos=start+height*(1-tick/100)
+                line(40,pos,right,pos)
+                text(33,pos+4,tick,anchor='end')
+            visible=set([i for i,v in enumerate(matrix[s]) if v][::-1][::label_step])
+            for i,(x,v) in enumerate(zip(centers,matrix[s])):
+                if not v:
+                    gap(x,start,height)
+                    continue
+                pos=start
+                labels=[]
+                for name,val in zip(answers,v):
+                    extent=height*val/100
+                    rect(x-sizes[i]/2+1,pos,sizes[i]-2,extent,palette[name])
+                    if i in visible and val>0: labels.append((pos+extent/2,_number(val)))
+                    pos+=extent
+                # Separate adjacent small labels without changing segment heights.
+                cursor=start+8
+                coords=[]
+                for mid,_ in labels:
+                    coords.append(max(cursor,mid))
+                    cursor=coords[-1]+15
+                cursor=start+height-8
+                for k in reversed(range(len(labels))):
+                    coords[k]=min(coords[k],cursor)
+                    cursor=coords[k]-15
+                for yy,(_,number) in zip(coords,labels):
+                    text(x,yy+4,number,'#000000',13,bold=True)
+    svg.append('</svg>')
+    encoded=base64.b64encode(''.join(svg).encode()).decode()
+    names = (['Indekss'] if len(sources)==1 else [METHODS.get(s,s) for s in sources]) if index else answers
+    key = legend(names,palette.values())
+    return ('<div class="barometer-chart" dir="rtl" role="region" aria-label="Grafiks; ritiniet horizontāli, lai skatītu visus periodus" tabindex="0" '
+            'style="width:100%;overflow-x:auto;min-width:0;scrollbar-color:#8896A6 #EDF0F4">'
+            f'<img dir="ltr" alt="Rezultātu grafiks" style="display:block;width:100%;min-width:{w}px;max-width:{max(640,w)}px;margin:0 auto;height:auto" '
+            'src="data:image/svg+xml;base64,'+encoded+'"></div>'+key+
+            '<div style="font:11px Arial;color:#637187;padding:6px 0">Datu avots: SKDS veiktas aptaujas</div>')

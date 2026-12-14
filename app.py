@@ -5,6 +5,7 @@ import streamlit as st
 from report_access import AccessDenied, ReportStore, read_share
 from frozen_content import snapshot_exports, snapshot_groups, group_body
 from report_exports import frozen_excel
+from report_layout import report_html
 
 st.set_page_config(page_title='Latvijas barometrs · pārskati', page_icon='📊', layout='wide', initial_sidebar_state='collapsed')
 MIME='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
@@ -68,7 +69,7 @@ def main():
                                    file_name='barometrs-grafiks.xlsx',mime=MIME,on_click='ignore')
         # Keep manifests on the server; only the chosen frozen view is rendered.
         html=re.sub(r'<!--rh-(?:excel|groups)-v1:[A-Za-z0-9+/=]+-->','',body.decode('utf-8'))
-        st.html(html)
+        st.html(report_html(html,entries))
     except (AccessDenied,ValueError) as exc:
         clear_grant();st.error(str(exc))
         if st.button('Ievadīt kodu vēlreiz'):st.rerun()
