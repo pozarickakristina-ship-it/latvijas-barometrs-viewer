@@ -121,3 +121,38 @@ def test_root_lists_nothing():
     from streamlit.testing.v1 import AppTest
     at=AppTest.from_file(str(Path(__file__).parents[1]/'app.py')).run()
     assert not at.exception and not at.get('html') and not at.get('download_button') and not at.get('file_uploader')
+
+
+def test_interactive_report_gate_and_restricted_fields(store, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    from group_explorer import MARK
+    import report_access
+    monkeypatch.setattr(report_access, 'ReportStore', lambda _:store)
+    data = dict(dimensions={'Grupa':['Pirmā','Otrā']},
+                metrics={'q':dict(name='Vērtējums',question='Test',answers=['Jā','Nē'],members=[],index=False)},
+                waves=[dict(source='WEB',period=p,weighted=False,cells=[
+                    [['Pirmā'],{'q':[40,40,0,0,0,20,20]}],
+                    [['Otrā'],{'q':[10,10,0,0,0,7,3]}]]) for p in ['01.2025','02.2025']])
+    raw = json.dumps(data).encode()
+    body = BODY + MARK + base64.b64encode(zlib.compress(raw)) + b'-->'
+    store.conn.execute('UPDATE rh_report_shares SET digest=?,body=?',(hashlib.sha256(body).hexdigest(),body))
+    store.conn.commit()
+    at = AppTest.from_file(str(Path(__file__).parents[1]/'app.py'),default_timeout=30)
+    at.secrets['reports']={'database_url':'interactive-test'}
+    at.query_params.update(r=TOKEN)
+    at.run()
+    assert not at.radio and not at.get('html')
+    at.text_input[0].set_value(CODE)
+    at.button[0].click().run()
+    assert not at.exception and not at.error
+    assert all('rh-cuts' not in h.value for h in at.get('html'))
+    at.radio[0].set_value('Grupu analīze').run()
+    at.radio[1].set_value('Salīdzināt grupas').run()
+    assert not at.error and not at.exception and at.get('download_button')
+    assert all('Indekss' not in r.options for r in at.radio)
+    html = ''.join(h.value for h in at.get('html'))
+    assert '50 %' in html and '70 %' not in html and 'rh-cuts' not in html
+    store.conn.execute("UPDATE rh_report_shares SET revoked_at='now'")
+    store.conn.commit()
+    at.run()
+    assert at.error and not at.get('html') and not at.get('download_button')

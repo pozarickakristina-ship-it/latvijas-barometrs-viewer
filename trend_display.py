@@ -63,12 +63,13 @@ def _number(value):
     return int(Decimal(str(value)).quantize(Decimal('1'),rounding=ROUND_HALF_UP))
 
 
-def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, paired=False):
+def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, paired=False,
+               series_names=None, observed_only=False):
     sources = list(dict.fromkeys(r['source'] for r in rows))
     answers = list(dict.fromkeys(r['answer'] for r in rows))
     series = sources if index else answers
     palette = {s:color(s,colors or {},index) for s in series}
-    periods = months(rows)
+    periods = list(dict.fromkeys(r['period'] for r in rows)) if observed_only else months(rows)
     lookup = {(r['source'],r['period'],r['answer']):r['value'] for r in rows}
     if len(lookup)!=len(rows): raise ValueError('Grafika datos ir dublikāti.')
     def values(s,p):
@@ -169,7 +170,7 @@ def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, pair
     svg.append('</svg>')
     encoded=base64.b64encode(''.join(svg).encode()).decode()
     names = (['Indekss'] if len(sources)==1 else [METHODS.get(s,s) for s in sources]) if index else answers
-    key = legend(names,palette.values())
+    key = legend(series_names or names,palette.values())
     return ('<div class="barometer-chart" dir="rtl" role="region" aria-label="Grafiks; ritiniet horizontāli, lai skatītu visus periodus" tabindex="0" '
             'style="width:100%;overflow-x:auto;min-width:0;scrollbar-color:#8896A6 #EDF0F4">'
             f'<img dir="ltr" alt="Rezultātu grafiks" style="display:block;width:100%;min-width:{w}px;max-width:{max(640,w)}px;margin:0 auto;height:auto" '

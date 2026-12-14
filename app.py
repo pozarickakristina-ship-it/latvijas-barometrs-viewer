@@ -51,11 +51,14 @@ def main():
             st.rerun()
         if st.button('Aizvērt pārskatu'):
             clear_grant();st.rerun()
-        views=snapshot_groups(row['body'])
+        from group_explorer import client_view
+        filtered=client_view(row['body'],'report_'+row['id']+'_',authorized)
+        if filtered is None:return
+        views=snapshot_groups(filtered)
         position=0
         if len(views)>1:
             position=st.selectbox('Respondentu grupa',range(len(views)),format_func=lambda i:views[i]['label'])
-        body=group_body(row['body'],position)
+        body=group_body(filtered,position)
         entries=snapshot_exports(body)['items']
         if entries:
             def download(positions=None):
