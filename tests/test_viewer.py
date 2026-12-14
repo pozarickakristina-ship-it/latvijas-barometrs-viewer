@@ -148,6 +148,7 @@ def test_interactive_report_gate_and_restricted_fields(store, monkeypatch):
     assert all('rh-cuts' not in h.value for h in at.get('html'))
     at.radio[0].set_value('Grupu analīze').run()
     at.radio[1].set_value('Salīdzināt grupas').run()
+    at.multiselect(key='report_id_ans_q').select('Jā').run()
     assert not at.error and not at.exception and at.get('download_button')
     assert all('Indekss' not in r.options for r in at.radio)
     html = ''.join(h.value for h in at.get('html'))

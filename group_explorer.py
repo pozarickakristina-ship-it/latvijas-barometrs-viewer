@@ -1,11 +1,12 @@
 """Shared analysis view. The client only receives chart values, not the slice."""
 import base64
 import json
+from hashlib import sha256
 import zlib
 from html import escape
 from io import BytesIO
 
-from trend_display import METHODS, _number, _period, trend_html
+from trend_display import METHODS, _number, _period, trend_html, answer_color, months
 
 MARK = b'<!--rh-cuts-v1:'
 MIN_N = 30
@@ -34,20 +35,23 @@ def describe(filters):
     return ' · '.join(k + ': ' + ', '.join(v) for k, v in filters.items()) or 'Visi respondenti'
 
 
-def point(cells, dims, filters, metric, q, answers, client):
+def combine(cells, dims, filters):
     """Combine disjoint cells first; apply the base rule after the union."""
     checks = [(dims.index(k), set(v)) for k, v in filters.items()]
-    members = metric['members'] or [q]
     totals = {}
     for key, bucket in cells:
         if not all(key[i] in values for i, values in checks):
             continue
-        for member in members:
-            vec = bucket[member]
+        for member, vec in bucket.items():
             if member not in totals:
                 totals[member] = list(vec)
             else:
                 totals[member] = [a + b for a, b in zip(totals[member], vec)]
+    return totals
+
+
+def point(totals, metric, q, answers, client):
+    members = metric['members'] or [q]
     n = 0
     value = None
     if totals:
@@ -57,9 +61,9 @@ def point(cells, dims, filters, metric, q, answers, client):
             if vec[1]:
                 value = 100 * sum(vec[5 + metric['answers'].index(a)] for a in set(answers)) / vec[1]
         elif metric['index']:
-            n = min(v[2] for v in totals.values())
-            if n and all(v[3] for v in totals.values()):
-                value = 100 * sum(v[4] / v[3] for v in totals.values()) / len(members)
+            n = min(totals[k][2] for k in members)
+            if n and all(totals[k][3] for k in members):
+                value = 100 * sum(totals[k][4] / totals[k][3] for k in members) / len(members)
     if client and n < MIN_N:
         return None, None
     return value, n
@@ -74,64 +78,124 @@ def results(data, indices, q, answers, filters, provide=None):
         wave = data['waves'][i]
         cells = wave['cells'] if client else provide(i, dims, q)
         for group, f in enumerate(filters):
-            value, n = point(cells, dims, f, metric, q, answers, client)
+            value, n = point(combine(cells, dims, f), metric, q, answers, client)
             rows.append(dict(period=wave['period'], source='AB'[group], answer='Vērtība',
                              value=value, n=n, weighted=wave['weighted']))
     return rows
 
 
+def compute(data, indices, filters, provide):
+    """Scan a survey once for the whole report, independent of the chart count."""
+    dims = list(data['dimensions']) if provide is None else list(dict.fromkeys(k for f in filters for k in f))
+    samples = []
+    for i in indices:
+        wave = data['waves'][i]
+        cells = wave['cells'] if provide is None else provide(i, dims)
+        for group, f in zip('AB', filters):
+            samples.append((dict(period=wave['period'], source=group, weighted=wave['weighted']),
+                            combine(cells, dims, f)))
+    return samples
+
+
+def chart_item(samples, metric, q, percent, chosen, client, manual):
+    distribution = percent and not chosen
+    series = metric['answers'] if distribution else ['Vērtība']
+    rows = []
+    for info, totals in samples:
+        for answer in series:
+            value, n = point(totals, metric, q, [answer] if distribution else chosen, client)
+            rows.append(dict(info, answer=answer, value=value, n=n))
+    title = caption(q, metric)
+    if percent:
+        title += ' · ' + ('Atbilžu sadalījums' if distribution else ' + '.join(chosen)) + ' (%)'
+    elif not metric['members']:
+        title += ' · Indekss'
+    return dict(rows=rows, title=title, unit='%' if percent else 'Indekss', composite=bool(metric['members']),
+                distribution=distribution, manual=manual, q=q, percent=percent)
+
+
 def workbook(rows, labels, title, method, unit, composite):
+    return export_book([dict(rows=rows, title=title, unit=unit, composite=composite,
+                             distribution=False, manual=True)], labels, method)
+
+
+def export_book(items, labels, method):
+    """Display and Excel use the same masked rows; no project lookup at download."""
     import xlsxwriter
     buf = BytesIO()
     book = xlsxwriter.Workbook(buf, {'in_memory': True, 'strings_to_formulas': False,
                                     'strings_to_urls': False})
-    front = book.add_worksheet('Grafiks')
-    data = book.add_worksheet('dati')
+    book.formats[0].set_font_name('Arial')
     head = book.add_format(dict(font_name='Arial', bold=True, font_color='white', bg_color='#203047'))
     num = book.add_format(dict(font_name='Arial', num_format='0.00'))
-    front.hide_gridlines(2)
-    front.set_column('A:A', 115)
     desc = book.add_format(dict(font_name='Arial', font_color='#233A50', text_wrap=True, valign='vcenter'))
-    for i, line in enumerate([title, method] + labels):
-        front.write_string(i, 0, line, desc)
-        front.set_row(i, 32 if len(line) < 160 else 70)
-    periods = list(dict.fromkeys(r['period'] for r in rows))
-    lookup = {(r['period'], r['source']): r for r in rows}
-    line = len(periods) > 1
-    chart = book.add_chart({'type': 'line' if line else 'column'})
-    chart.set_size({'width': 790, 'height': 388})
-    chart.set_title({'name': title[:180], 'name_font': {'name': 'Arial', 'size': 13}})
-    chart.set_y_axis({'name': unit, 'num_format': '0'})
-    chart.set_legend({'position': 'bottom'})
-    data.set_column(0, 6, 21)
-    data.write_string(0, 0, 'Periods', head)
-    data.write_string(0, 1, 'Svērti dati', head)
-    for i, p in enumerate(periods, 1):
-        data.write_string(i, 0, p)
-        data.write_string(i, 1, 'Jā' if lookup[p, 'A']['weighted'] else 'Nē')
-    for j, label in enumerate(labels):
-        group = 'AB'[j]
-        col = 2 + 2*j
-        data.write_string(0, col, group + ' · ' + unit, head)
-        data.write_string(0, col+1, group + (' · min. n' if composite else ' · n'), head)
-        for i, p in enumerate(periods, 1):
-            row = lookup[p, group]
-            if row['value'] is not None:
-                data.write_number(i, col, row['value'], num)
-            if row['n'] is not None:
-                data.write_number(i, col+1, row['n'])
-        style = {'line': {'color': COLORS[j], 'width': 2},
-                 'marker': {'type': 'circle', 'size': 5, 'fill': {'color': COLORS[j]},
-                            'border': {'color': COLORS[j]}}} if line else {'fill': {'color': COLORS[j]}}
-        chart.add_series(dict(name=group, categories=['dati', 1, 0, len(periods), 0],
-                              values=['dati', 1, col, len(periods), col],
-                              data_labels={'value': True, 'num_format': '0',
-                                           'position': ('above' if j == 0 else 'below') if line else 'outside_end'},
-                              **style))
-        data.write_string(len(periods)+2+j, 0, label)
+    sheets = [book.add_worksheet('Grafiks' if len(items)==1 else f'Grafiks {i+1:02d}') for i in range(len(items))]
+    data = book.add_worksheet('dati')
+    data.set_column(0, 0, 27)
+    data.set_column(1, 24, 23)
     data.freeze_panes(1, 1)
-    front.insert_chart(len(labels)+3, 0, chart)
-    front.write_string(len(labels)+24, 0, 'Datu avots: SKDS veiktas aptaujas', desc)
+    cursor = 0
+    for front, item in zip(sheets, items):
+        title, rows = item['title'], item['rows']
+        front.hide_gridlines(2)
+        front.set_column('A:A', 120)
+        for i, line in enumerate([title, method] + labels):
+            front.write_string(i, 0, line, desc)
+            front.set_row(i, 32 if len(line) < 160 else 70)
+        periods = list(dict.fromkeys(r['period'] for r in rows)) if item['manual'] else months(rows)
+        answers = list(dict.fromkeys(r['answer'] for r in rows))
+        lookup = {(r['period'], r['source'], r['answer']): r for r in rows}
+        stacked = item['distribution']
+        line = len(periods)>1 and not stacked
+        data.write_row(cursor, 0, ['Periods','Svērti dati'], head)
+        first = cursor+1
+        last = cursor+len(periods)
+        for i, p in enumerate(periods, first):
+            data.write_string(i, 0, p)
+            r = lookup.get((p, 'A', answers[0]))
+            if r:
+                data.write_string(i, 1, 'Jā' if r['weighted'] else 'Nē')
+        series = []
+        for j, label in enumerate(labels):
+            group = 'AB'[j]
+            start = 2+j*(1+len(answers))
+            for a, answer in enumerate(answers):
+                name = answer if stacked else item['unit']
+                col = start+a
+                data.write_string(cursor, col, group+' · '+name, head)
+                for i, p in enumerate(periods, first):
+                    r = lookup.get((p, group, answer))
+                    if r and r['value'] is not None:
+                        data.write_number(i, col, r['value'], num)
+                    if a==0 and r and r['n'] is not None:
+                        data.write_number(i, start+len(answers), r['n'])
+                color = answer_color(answer) if stacked else COLORS[j]
+                series.append((group, answer if stacked else group, col, color))
+            data.write_string(cursor, start+len(answers), group + (' · min. n' if item['composite'] else ' · n'), head)
+        data.write_string(last+1, 0, title+' · '+method)
+        for j, label in enumerate(labels):
+            data.write_string(last+2+j, 0, label)
+        cursor = last+3+len(labels)
+        chart_row = len(labels)+3
+        for group in ('AB'[:len(labels)] if stacked else ['']):
+            chart = book.add_chart({'type':'line' if line else 'column', **({'subtype':'stacked'} if stacked else {})})
+            chart.set_size({'width': max(810, min(2200, len(periods)*48)), 'height': 415})
+            chart.set_title({'name': ((group+' · ' if group else '')+title)[:210], 'name_font': {'name':'Arial', 'size':13}})
+            chart.set_y_axis({'name': item['unit'], 'num_format':'0', **({'min':0, 'max':100} if stacked else {})})
+            chart.set_legend({'position':'bottom', 'font':{'name':'Arial'}})
+            chart.show_blanks_as('gap')
+            for g, name, col, color in (reversed(series) if stacked else series):
+                if group and g != group:
+                    continue
+                style = {'line':{'color': color, 'width':2}, 'marker':{'type':'circle', 'size':5,
+                         'fill':{'color':color}, 'border':{'color':color}}} if line else {'fill':{'color':color}}
+                pos = ('above' if g=='A' else 'below') if line else 'center' if stacked else 'outside_end'
+                chart.add_series(dict(name=name, categories=['dati',first,0,last,0], values=['dati',first,col,last,col],
+                                      data_labels={'value':True,'num_format':'0;-0;;' if stacked else '0',
+                                                   'position':pos,'font':{'name':'Arial'}}, **style))
+            front.insert_chart(chart_row, 0, chart)
+            chart_row += 22
+        front.write_string(chart_row, 0, 'Datu avots: SKDS veiktas aptaujas', desc)
     book.close()
     return buf.getvalue()
 
@@ -147,15 +211,21 @@ def pick_groups(st, options, key):
 
     def fields(keys, prefix):
         out = {}
-        for start in range(0, len(keys), 2):
-            chunk = keys[start:start+2]
+        for start in range(0, len(keys), 4):
+            chunk = keys[start:start+4]
             for col, k in zip(st.columns(len(chunk)), chunk):
                 chosen = col.multiselect(k, options[k], key=prefix+k, placeholder='Visi')
                 if chosen:
                     out[k] = chosen
         return out
 
-    start, clear = st.columns([3, 1])
+    def compare_values(field, values):
+        st.session_state[root+'mode'] = 'Salīdzināt grupas'
+        st.session_state[root+'axis'] = field
+        for code, value in zip('AB', values):
+            st.session_state[root+code+'axis_'+field] = [value]
+
+    start, clear = st.columns([5, 1])
     compare = start.radio('Grupas', ['Viena grupa', 'Salīdzināt grupas'], horizontal=True,
                           label_visibility='collapsed', key=root+'mode') == 'Salīdzināt grupas'
     clear.button('Notīrīt', key=key+'clear', on_click=reset, help='Notīrīt grupu filtrus')
@@ -163,7 +233,8 @@ def pick_groups(st, options, key):
     separate = False
     if compare:
         independent = 'Atsevišķi nosacījumi katrai grupai'
-        axis = st.selectbox('Salīdzināt pēc', names[:1] + [independent] + names[1:], key=root+'axis')
+        chooser, left, right = st.columns(3)
+        axis = chooser.selectbox('Salīdzināt pēc', names[:1] + [independent] + names[1:], key=root+'axis')
         separate = axis == independent
     available = [k for k in names if k != axis]
     if separate:
@@ -175,21 +246,27 @@ def pick_groups(st, options, key):
             with col:
                 st.markdown('**Grupa ' + code + '**')
                 current = {}
-                for k in keys:
-                    current.update(fields([k], root+code+'_'))
+                for i in range(0, len(keys), 2):
+                    current.update(fields(keys[i:i+2], root+code+'_'))
                 result.append(current)
         return result
 
     if compare:
         values = options[axis]
-        left, right = st.columns(2)
         def group(col, code, default):
-            return col.multiselect('Grupa ' + code + ' · ' + axis, values, default=default,
-                                   key=root+code+'axis_'+axis, placeholder='Visi respondenti')
+            widget = root+code+'axis_'+axis
+            return col.multiselect('Grupa ' + code + ' · ' + axis, values,
+                                   default=None if widget in st.session_state else default,
+                                   key=widget, placeholder='Visi respondenti')
         a = group(left, 'A', values[:1])
         b = group(right, 'B', values[1:2])
+        def use_all(code):
+            st.session_state[root+code+'axis_'+axis] = []
+        for col, code in [(left, 'A'), (right, 'B')]:
+            col.button('Visi · bez šī ierobežojuma', key=root+code+'all', type='tertiary',
+                       on_click=use_all, args=(code,))
         if available:
-            st.markdown('**Kopīgie filtri**')
+            st.markdown('**Kopīgie filtri abām grupām**')
     quick = [k for k in available if k in COMMON]
     if not quick:
         quick = available[:4]
@@ -200,30 +277,32 @@ def pick_groups(st, options, key):
             more = st.multiselect('Pievienot filtrus', other, key=root+'more_'+str(axis),
                                   placeholder='Piemēram, izglītība vai ienākumi')
             common.update(fields(more, root+'common_'))
-    st.caption('Tukšs lauks — visi. Vienā laukā izvēles summējas, starp laukiem jāizpildās visiem nosacījumiem.')
+    st.caption('Tukšs lauks — visi. Vairākas vērtības vienā laukā veido vienu grupu. Filtri attiecas uz visiem grafikiem.')
     if not compare:
+        for k, values in common.items():
+            if len(values)==2:
+                st.button('Salīdzināt atsevišķi: ' + ' un '.join(values), key=root+'compare_'+k,
+                          on_click=compare_values, args=(k, values))
         return [common]
     return [dict({axis: v} if v else {}, **common) for v in (a, b)]
 
 
-def pick_metric(st, data, key):
-    metrics = data['metrics']
-    def caption(q):
-        prefix = q.rsplit('_', 1)[-1].upper() + ' · ' if q.startswith('barometer_n') else ''
-        return prefix + metrics[q]['name']
+
+def caption(q, metric):
+    prefix = q.rsplit('_', 1)[-1].upper() + ' · ' if q.startswith('barometer_n') else ''
+    return prefix + metric['name']
+
+
+def choose_scope(st, data, key):
     sources = list(dict.fromkeys(w['source'] for w in reversed(data['waves'])))
-    cols = st.columns([2, 1, 1] if len(sources) > 1 else [2, 1])
-    q = cols[0].selectbox('Jautājums vai kopējais indekss', list(metrics), format_func=caption,
-                          key=key+'metric')
-    source = sources[0]
-    if len(sources)>1:
-        source = cols[1].selectbox('Aptauja', sources, format_func=lambda s: METHODS.get(s, s), key=key+'source')
+    a, b, c = st.columns([1, 1, 1.5])
+    source = a.selectbox('Aptauja', sources, format_func=lambda s: METHODS.get(s, s), key=key+'source')
     indices = [i for i, w in enumerate(data['waves']) if w['source'] == source]
     dates = [data['waves'][i]['period'] for i in indices]
     manual = False
     if len(dates)>1:
         modes = ['Pēdējās 12 aptaujas', 'Pēdējās 24 aptaujas', 'Visas aptaujas', 'Izvēlēties periodus']
-        mode = cols[-1].selectbox('Periods', modes, key=key+'window')
+        mode = b.selectbox('Periods', modes, key=key+'window', index=2 if data.get('start') else 0)
         if mode == modes[-1]:
             manual = True
             chosen = st.multiselect('Aptaujas', dates[::-1], default=[dates[-1]], key=key+'dates_'+source)
@@ -231,26 +310,19 @@ def pick_metric(st, data, key):
         elif mode != modes[2]:
             indices = indices[-(12 if mode == modes[0] else 24):]
     else:
-        cols[-1].caption('Periods · ' + dates[0])
-    metric = metrics[q]
-    answers = []
-    if metric['question']:
-        st.caption(metric['question'])
-    if metric['answers']:
-        left, right = st.columns([1, 2]) if metric['index'] else (None, st)
-        percent = not metric['index'] or left.radio('Rādītājs', ['Atbildes · %', 'Indekss'], horizontal=True,
-                                                   key=key+'kind') == 'Atbildes · %'
-        if percent:
-            answers = right.multiselect('Atbildes · %' if not metric['index'] else 'Atbildes',
-                                        metric['answers'], default=metric['answers'][:1], key=key+'ans_'+q,
-                                        help='Atlasot vairākas atbildes, redzams to kopējais īpatsvars.')
-            if not answers:
-                st.info('Izvēlieties vismaz vienu atbildi.')
-                return
-    if not indices:
-        st.info('Atlasiet vismaz vienu aptauju.')
-        return
-    return q, source, indices, answers, caption(q), manual
+        b.caption('Periods · ' + dates[0])
+    metrics = data['metrics']
+    ids = list(metrics)
+    form = c.selectbox('Grafiki', ['Visi grafiki', 'Tikai atbildes · %', 'Tikai indeksi', 'Izvēlēties grafikus']
+                       if any(m['answers'] for m in metrics.values()) and any(m['index'] for m in metrics.values())
+                       else ['Visi grafiki','Izvēlēties grafikus'], key=key+'form')
+    choices = [(q, p) for q in ids for p in (True,False)
+               if (metrics[q]['answers'] and form!='Tikai indeksi' if p else metrics[q]['index'] and form!='Tikai atbildes · %')]
+    if form == 'Izvēlēties grafikus':
+        choices = st.multiselect('Rādīt tikai šos grafikus', choices, key=key+'charts',
+                                 format_func=lambda x:caption(x[0], metrics[x[0]])+(' · %' if x[1] else ' · Indekss'),
+                                 placeholder='Meklējiet pēc numura vai nosaukuma')
+    return source, indices, choices, manual or data.get("start", {}).get("manual", False)
 
 
 def show_cards(st, rows, labels, unit, composite):
@@ -276,94 +348,190 @@ def show_cards(st, rows, labels, unit, composite):
     st.html('<div style="display:flex;flex-wrap:wrap;gap:12px;color:#21364C;font:14px/1.45 Arial">'+panes+'</div>')
 
 
-def explorer(data, key, provide=None, authorize=None):
+
+def download_button(st, items, labels, method, key, authorize, single=False):
+    available = [item for item in items if any(r['value'] is not None for r in item['rows'])]
+    def download():
+        if authorize:
+            authorize()
+        return export_book(available, labels, method)
+    text = 'Šis grafiks · Excel' if single else f'Lejupielādēt visus redzamos grafikus · Excel ({len(available)})'
+    st.download_button(text, download, 'barometrs-grupas.xlsx',
+                       'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                       key=key, on_click='ignore', disabled=not available, type='tertiary' if single else 'primary')
+
+
+def draw_item(st, item, labels, method, key, authorize):
+    rows = item['rows']
+    dist = item['distribution']
+    latest = rows[-1]['period']
+    has_data = any(r['value'] is not None for r in rows)
+    if not has_data:
+        st.info('Šai atlasei nav pieejamu rezultātu. Paplašiniet periodu vai noņemiet kādu filtru.')
+        return
+    if not dist:
+        show_cards(st, rows, labels, item['unit'], item['composite'])
+    else:
+        latest_bases = {r['source']:r['n'] for r in rows if r['period']==latest}
+        for j, (g,n) in enumerate(latest_bases.items()):
+            base = 'n = '+str(n) if n is not None else 'Nav datu vai n < 30'
+            st.html(f'<div style="font:14px Arial;color:{COLORS[j]}">{escape(labels[j])} · <b>{base}</b></div>')
+    if rows[0]['period']!=latest or dist:
+        st.html(trend_html(rows, index=not dist, colors={} if dist else dict(zip('AB', COLORS)),
+                           height=155 if dist and len(labels)>1 else 215, observed_only=item['manual'],
+                           series_names=None if dist else labels))
+    else:
+        bars = []
+        for j, r in enumerate(rows):
+            if r['value'] is None:
+                continue
+            scale = 1 if item['percent'] else .5
+            pivot = 0 if item['percent'] else 50
+            width = min(100 * scale, abs(r['value']) * scale)
+            offset = pivot - width if r['value'] < 0 else pivot
+            bars.append(f'<div style="display:flex;align-items:center;gap:14px;margin:12px 0">'
+                        f'<b>{r["source"]}</b><div style="background:#EEF2F7;flex:1;position:relative;height:22px">'
+                        f'<div style="position:absolute;left:{offset}%;width:{width}%;height:100%;background:{COLORS[j]}"></div>'
+                        f'<div style="position:absolute;left:{pivot}%;height:100%;border-left:1px solid #718196"></div>'
+                        f'</div><b style="min-width:36px">{_number(r["value"])}</b></div>')
+        st.html(''.join(bars))
+        st.caption('Datu avots: SKDS veiktas aptaujas')
+    with st.expander('Skaitļi un respondentu skaits'):
+        table = []
+        for r in rows:
+            table.append({'Periods': r['period'], 'Grupa': r['source'],
+                          **({'Atbilde': r['answer']} if dist else {}),
+                          item['unit']: str(_number(r['value'])) if r['value'] is not None else '—',
+                          'Min. n' if item['composite'] else 'n': str(r['n']) if r['n'] is not None else '—',
+                          'Svērti dati': 'Jā' if r['weighted'] else 'Nē'})
+        st.dataframe(table, hide_index=True, width='stretch')
+    download_button(st, [item], labels, method, key, authorize, single=True)
+
+
+def apply_start(st, key, options, start):
+    """Seed visible controls only once. Never infer additional permissions."""
+    if not start or st.session_state.get(key+'started'):
+        return
+    root = key+'cut_'
+    filters = start['filters']
+    names = [k for k in COMMON if k in options]+[k for k in options if k not in COMMON]
+    if len(filters)==2:
+        st.session_state[root+'mode'] = 'Salīdzināt grupas'
+        axis = start.get('axis')
+        if axis not in names:
+            st.session_state[root+'axis'] = 'Atsevišķi nosacījumi katrai grupai'
+            st.session_state[root+'extras'] = [k for k in names[4:] if any(k in f for f in filters)]
+            for code, f in zip('AB', filters):
+                for k, values in f.items():
+                    st.session_state[root+code+'_'+k] = values
+        else:
+            st.session_state[root+'axis'] = axis
+            for code, f in zip('AB', filters):
+                st.session_state[root+code+'axis_'+axis] = f.get(axis, [])
+    else:
+        axis = None
+    if len(filters)==1 or axis in names:
+        available = [k for k in names if k != axis]
+        quick = [k for k in available if k in COMMON] or available[:4]
+        st.session_state[root+'more_'+str(axis)] = [k for k in filters[0] if k in available and k not in quick]
+        for k, values in filters[0].items():
+            if k != axis:
+                st.session_state[root+'common_'+k] = values
+    for q, answers in start.get('answers', {}).items():
+        st.session_state[key+'ans_'+q] = answers
+    st.session_state[key+'started'] = True
+
+
+def explorer(data, key, provide=None, authorize=None, handoff=None):
     import streamlit as st
     client = provide is None
-    with st.container(border=True):
-        picked = pick_metric(st, data, key)
-        if not picked:
-            return
-        q, source, indices, answers, name, manual = picked
-    with st.container(key='group_layout_'+key):
-        left, right = st.columns([1, 1.6], gap='medium')
-    st.html("""<style>
-        [class*="st-key-group_layout_"] {container-type:inline-size}
-        @container (max-width: 860px) {
-          [class*="st-key-group_layout_"] > div[data-testid="stHorizontalBlock"] {flex-wrap:wrap}
-          [class*="st-key-group_layout_"] > div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"]
-          {width:100%;flex:1 1 100%;min-width:100%}
-        }
-        </style>""")
-    with left, st.container(border=True):
+    apply_start(st, key, data['dimensions'], data.get('start'))
+    tag = 'ga'+sha256(key.encode()).hexdigest()[:10]
+    st.html(f'''<style>
+    .st-key-nav_{tag} {{position:sticky;top:3.75rem;background:white;z-index:5;}}
+    .st-key-filter_{tag} [data-baseweb="tag"] {{background:#126879;}}
+    .st-key-filter_{tag} [data-testid="stVerticalBlock"] {{gap:0.6rem;}}
+    </style>''')
+    with st.container(border=True,key='filter_'+tag):
+        st.html(f'<div id="{tag}-filters" style="scroll-margin-top:120px;display:flex;justify-content:space-between;font:600 16px Arial;color:#233A50">'
+                'Atlase visiem grafikiem'
+                f'<a href="#{tag}-results" target="_self" style="color:#126879;text-decoration:none">Skatīt grafikus ↓</a></div>')
+        source, indices, choices, manual = choose_scope(st, data, key)
         filters = pick_groups(st, data['dimensions'], key)
+    if not indices or not choices:
+        st.info('Izvēlieties vismaz vienu aptauju un grafiku.')
+        return
     if len(filters)==2 and all(set(filters[0].get(k, [])) == set(filters[1].get(k, []))
                                for k in set(filters[0]) | set(filters[1])):
-        right.info('Abas grupas ir vienādas. Mainiet A vai B grupas nosacījumus.')
+        st.info('Abas grupas ir vienādas. Mainiet A vai B grupas nosacījumus.')
         return
-    rows = results(data, indices, q, answers, filters, provide)
-    labels = [letter+' · '+describe(f) for letter, f in zip('AB', filters)]
-    composite = bool(data['metrics'][q]['members'])
-    unit = '%' if answers else 'Indekss'
-    title = name + (' · ' + ' + '.join(answers) + ' (%)' if answers else '' if composite else ' · Indekss')
     method = METHODS.get(source, source)
-    with right, st.container(border=True):
-        st.subheader(title, anchor=False)
-        st.caption(method+' · '+rows[-1]['period']+' · '+('Svērti dati' if rows[-1]['weighted'] else 'Nesvērti dati'))
-        show_cards(st, rows, labels, unit, composite)
-        if client:
-            st.caption('Rezultāti ar mazāk nekā 30 respondentiem netiek rādīti.')
-        elif any(0 < r['n'] < MIN_N for r in rows):
-            st.warning('Dažos periodos n < 30. Mazas grupas rezultāti nav pietiekami droši secinājumiem.')
-        if not any(r['value'] is not None for r in rows):
-            st.info('Šai atlasei nav pieejamu rezultātu. Noņemiet kādu filtru vai paplašiniet periodu.')
-            return
-        if len(indices)>1:
-            st.html(trend_html(rows, index=True, colors=dict(zip('AB', COLORS)), height=220,
-                               series_names=labels, observed_only=manual))
-        else:
-            bars = []
-            for j, r in enumerate(rows):
-                if r['value'] is None:
-                    continue
-                scale = 1 if answers else .5
-                pivot = 0 if answers else 50
-                width = min(100 * scale, abs(r['value']) * scale)
-                offset = pivot - width if r['value'] < 0 else pivot
-                bars.append(f'<div style="display:flex;align-items:center;gap:14px;margin:12px 0">'
-                            f'<b>{r["source"]}</b><div style="background:#EEF2F7;flex:1;position:relative;height:22px">'
-                            f'<div style="position:absolute;left:{offset}%;width:{width}%;height:100%;background:{COLORS[j]}"></div>'
-                            f'<div style="position:absolute;left:{pivot}%;height:100%;border-left:1px solid #718196"></div>'
-                            f'</div><b style="min-width:36px">{_number(r["value"])}</b></div>')
-            st.html(''.join(bars))
-            st.caption('Datu avots: SKDS veiktas aptaujas')
-        st.caption('n — nesvērtais atbilžu skaits.' if not composite else
-                   'Min. n — mazākais nesvērtais atbilžu skaits starp indeksa jautājumiem.')
-        with st.expander('Skaitļi un respondentu skaits pa periodiem'):
-            table = []
-            for r in rows:
-                table.append({'Periods': r['period'], 'Grupa': r['source'],
-                              unit: str(_number(r['value'])) if r['value'] is not None else '—',
-                              'Min. n' if composite else 'n': str(r['n']) if r['n'] is not None else '—',
-                              'Svērti dati': 'Jā' if r['weighted'] else 'Nē'})
-            st.table(table, hide_index=True)
-        def download():
-            if authorize:
-                authorize()
-            return workbook(rows, labels, title, method, unit, composite)
-        st.download_button('Lejupielādēt grafiku un datus · Excel', download,
-                           'barometrs-grupas.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-                           key=key+'excel', on_click='ignore')
+    periods = [data['waves'][i]['period'] for i in indices]
+    labels = [letter+' · '+describe(f) for letter, f in zip('AB', filters)]
+    dates = periods[0] if len(periods)==1 else periods[0]+' – '+periods[-1]
+    metrics = data['metrics']
+    ids = list(dict.fromkeys(q for q, _ in choices))
+    def jump(anchor, text):
+        return f'<a href="#{tag}-{anchor}" target="_self" style="color:#135774;font-weight:600;text-decoration:none;padding:6px 9px;white-space:nowrap">{escape(text)}</a>'
+    anchors = ''.join(jump(i, q.split('_')[-1].upper() if q.startswith('barometer_n') else
+                           {'barometer_overall':'Kopējais','barometer_present':'Tagadne','barometer_future':'Nākotne'}.get(q,metrics[q]['name']))
+                      for i,q in enumerate(ids))
+    with st.container(key='nav_'+tag):
+        st.html(f'<nav style="display:flex;align-items:center;overflow-x:auto;background:#EFF5F9;border-radius:10px;font:14px Arial;padding:4px">'
+                +jump('filters','↑ Filtri')+jump('results','Excel')+anchors+'</nav>')
+    st.html(f'<div id="{tag}-results" style="scroll-margin-top:125px;font:600 17px Arial;color:#233A50">Rezultāti · {escape(method)} · {escape(dates)}</div>')
+    for j, label in enumerate(labels):
+        st.html(f'<div style="font:600 15px Arial;color:{COLORS[j]};border-left:4px solid {COLORS[j]};padding-left:10px">{escape(label)}</div>')
+    samples = compute(data, indices, filters, provide)
+    actions = st.container()
+    notice = st.empty()
+    items, answers = [], {}
+    for i, q in enumerate(ids):
+        m = metrics[q]
+        kinds = [p for p in (True, False) if (q, p) in choices]
+        with st.container(border=True):
+            st.html(f'<div id="{tag}-{i}" style="scroll-margin-top:125px;font:600 21px Arial;color:#203047">{escape(caption(q, m))}</div>')
+            if m['question']:
+                st.caption(m['question'])
+            if True in kinds:
+                answers[q] = st.multiselect('Atbildes · %', m['answers'], key=key+'ans_'+q,
+                                             placeholder='Visas atbildes · izvēlieties vienu vai vairākas, lai salīdzinātu īpatsvaru',
+                                             help='Tukšs lauks rāda pilnu sadalījumu. Atlasītās atbildes summē vienā rādītājā abām grupām.')
+            panes = st.columns(len(kinds))
+            for col, percent in zip(panes, kinds):
+                chosen = answers[q] if percent else []
+                item = chart_item(samples, m, q, percent, chosen, client, manual)
+                items.append(item)
+                with col:
+                    heading = (' + '.join(chosen) or 'Atbilžu sadalījums')+' · %' if percent else 'Indekss'
+                    st.markdown('**'+heading+'** · '+periods[-1])
+                    draw_item(st, item, labels, method, key+'xlsx_'+q+str(percent), authorize)
+    if not any(r['value'] is not None for t in items for r in t['rows']):
+        notice.info('Šai atlasei nav pieejamu rezultātu. Paplašiniet periodu vai noņemiet kādu filtru.')
+    elif not client and any(0 < r['n'] < MIN_N for t in items for r in t['rows']):
+        notice.warning('Dažos periodos n < 30. Mazas grupas rezultāti nav pietiekami droši secinājumiem.')
+    with actions:
+        st.caption('n — nesvērtais atbilžu skaits. Kopējiem indeksiem rāda mazāko jautājumu bāzi.' +
+                   (' Rezultātus ar n < 30 nerāda.' if client else ''))
+        download_button(st, items, labels, method, key+'all_excel', authorize)
+        if handoff and any(r['value'] is not None for t in items for r in t['rows']):
+            handoff(dict(source=source, periods=periods, choices=choices, filters=filters,
+                         axis=st.session_state.get(key+'cut_axis') if len(filters)>1 else None,
+                         answers=answers, manual=manual))
 
 
-def switch(st, key):
-    return st.radio('Skats', ['Pārskats', 'Grupu analīze'], horizontal=True,
-                    key=key+'view', help='Atlasiet respondentus vai salīdziniet divas grupas vienā grafikā.') == 'Grupu analīze'
+def switch(st, key, active=False):
+    return st.radio('Skats', ['Pārskats', 'Grupu analīze'], horizontal=True, index=int(active),
+                    key=key+'view', help='Grupu analīzē vienreiz izvēlieties filtrus visam pārskatam.') == 'Grupu analīze'
 
 
 def client_view(body, key, authorize=None):
     import streamlit as st
     html, payload = split_view(body)
-    if payload and switch(st, key):
-        explorer(thaw(payload), key, authorize=authorize)
-        return None
+    if payload:
+        data = thaw(payload)
+        if switch(st, key, active=bool(data.get('start'))):
+            explorer(data, key, authorize=authorize)
+            return None
+        st.session_state.pop(key+'started',None)
     return html
