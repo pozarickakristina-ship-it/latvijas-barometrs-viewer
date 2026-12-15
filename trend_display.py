@@ -4,10 +4,13 @@ from decimal import Decimal, ROUND_HALF_UP
 from html import escape
 import math
 import re
+import textwrap
 import unicodedata
 
 METHODS = {'WEB':'Interneta aptauja', 'PAPI':'Tiešās intervijas'}
 LINES = {'WEB':'#3267A8', 'PAPI':'#9061A6'}
+ALL = 'Visi respondenti'
+BASELINE = '#10263F'
 PASTEL = {'#087F73':'#65B7A8', '#58A494':'#AED9CD', '#BAC3CF':'#D7DEE6',
           '#D17F8A':'#EDB9C0', '#B84457':'#D98494', '#969BA3':'#B9BDC4'}
 
@@ -33,7 +36,7 @@ def color(key, custom, index=False):
 def legend(names, colors):
     # Sibling of the scroller: always visible, even at the newest end of a long series.
     return ('<div class="trend-legend" style="display:grid;gap:4px;padding:4px 0;font:14px/1.35 Arial;color:#34435A">' +
-            ''.join('<div style="display:flex;align-items:center;gap:8px"><span style="flex:none;width:12px;'
+            ''.join('<div style="display:flex;align-items:center;gap:8px;'+('font-weight:700;color:'+BASELINE if name==ALL else '')+'"><span style="flex:none;width:12px;'
                     'height:12px;border-radius:3px;background:'+c+'"></span>'+escape(name)+'</div>'
                     for name,c in zip(names,colors))+'</div>')
 
@@ -63,8 +66,17 @@ def _number(value):
     return int(Decimal(str(value)).quantize(Decimal('1'),rounding=ROUND_HALF_UP))
 
 
+def data_label(value):
+    if value is None or value == 0:
+        return ''
+    if abs(value)<.5:
+        n = Decimal(str(value)).quantize(Decimal('0.1'),rounding=ROUND_HALF_UP)
+        return str(n).replace('.',',') if n else ('<0,1' if value>0 else '−<0,1')
+    return str(_number(value))
+
+
 def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, paired=False,
-               series_names=None, observed_only=False):
+               series_names=None, observed_only=False, groups=None):
     sources = list(dict.fromkeys(r['source'] for r in rows))
     answers = list(dict.fromkeys(r['answer'] for r in rows))
     series = sources if index else answers
@@ -82,6 +94,11 @@ def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, pair
     vertical = len(periods)>6 or any(len(p)>7 for p in periods) or any(missing)
     # A missing month uses a thin, labelled slot, never a zero-valued observation.
     regular = max(34 if vertical else 73,(440-21*sum(missing))/max(1,missing.count(False)))
+    cluster = bool(groups and len(sources)>1 and not index)
+    if cluster:
+        captions={s:textwrap.wrap(s,20) or [s] for s in sources}
+        label_height=max(100 if any(missing) else 0,10+max(len(z) for parts in captions.values() for z in parts)*8)
+        regular=max(len(sources)*max(43,15*max(map(len,captions.values()))+6)+14,regular)
     sizes = [21 if gap else regular for gap in missing]
     x = 40
     centers = []
@@ -90,11 +107,11 @@ def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, pair
         x += width
     right = x
     w = round(right+12)
-    levels = len(sources) if not index or paired else 1
+    levels = len(sources) if (not index or paired) and not cluster else 1
     h = height*levels + 26*(levels-1)
-    top = 27 if levels>1 else 17
+    top = 34 if cluster else 27 if levels>1 else 17
     bottom = top+h
-    total = bottom+(95 if vertical and any(len(p)>7 for p in periods) else 69 if vertical else 32)
+    total = bottom+(label_height if cluster else 95 if vertical and any(len(p)>7 for p in periods) else 69 if vertical else 32)
     svg = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{total}" viewBox="0 0 {w} {total}" font-family="Arial" font-size="12" fill="#43556C">']
     def text(x,y,label,ink='#43556C',size=12,anchor='middle',rotate=False,bold=False):
         transform = f' transform="rotate(-90 {x:.2f} {y:.2f})"' if rotate else ''
@@ -108,7 +125,13 @@ def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, pair
         rect(x-9,y,18,extent,'#E1E6EC')
         text(x+4,y+extent/2,'Nav datu','#506077',11,rotate=True)
     for i,(p,x) in enumerate(zip(periods,centers)):
-        if vertical: text(x+4,bottom+7,p,size=11,anchor='end',rotate=True)
+        if cluster:
+            if missing[i]:
+                text(x+4,bottom+7,p,size=11,anchor='end',rotate=True)
+            else:
+                rect(x-sizes[i]/2+5,2,sizes[i]-10,24,'#EDF2F7')
+                text(x,19,p,BASELINE,13,bold=True)
+        elif vertical: text(x+4,bottom+7,p,size=11,anchor='end',rotate=True)
         else: text(x,bottom+18,p,size=11)
     if index:
         nums = [v[0] for data in matrix.values() for v in data if v]
@@ -121,30 +144,57 @@ def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, pair
             text(33,y(tick)+4,tick,anchor='end')
         for i,x in enumerate(centers):
             if missing[i]: gap(x,top,h)
-        for s in sources:
+        for s in sorted(sources,key=lambda s:s==ALL):
+            reference = s==ALL and len(sources)>1
             prev=None
             for i,(x,v) in enumerate(zip(centers,matrix[s])):
                 if not v:
                     prev=None
                     continue
                 pos=y(v[0])
-                if prev: line(*prev,x,pos,palette[s],2.5)
-                svg.append(f'<circle cx="{x:.2f}" cy="{pos:.2f}" r="3.3" fill="{palette[s]}"/>')
+                if prev: line(*prev,x,pos,palette[s],4 if reference else 2.5)
+                if reference:
+                    svg.append(f'<rect x="{x-4.5:.2f}" y="{pos-4.5:.2f}" width="9" height="9" fill="{BASELINE}" stroke="white" stroke-width="1"/>')
+                else:
+                    svg.append(f'<circle cx="{x:.2f}" cy="{pos:.2f}" r="3.3" fill="{palette[s]}"/>')
                 prev=(x,pos)
         for i,x in enumerate(centers):
             at_x=sorted((matrix[s][i][0],s) for s in sources if matrix[s][i])
-            for j,(value,s) in enumerate(at_x):
-                text(x,y(value)+(17 if len(at_x)>1 and j==0 else -9),_number(value),palette[s],13)
+            labels=[(v,s) for v,s in reversed(at_x) if data_label(v)]
+            slots=[]
+            for j,(v,s) in enumerate(labels):
+                offset=17 if j==len(labels)-1 and j else -9
+                slots.append(max(y(v)+offset,slots[-1]+15 if slots else top+2))
+            limit=bottom+7
+            for j in range(len(slots)-1,-1,-1):
+                slots[j]=min(limit,slots[j])
+                limit=slots[j]-15
+            for (v,s),yy in zip(labels,slots):
+                text(x,yy,data_label(v),palette[s],13,bold=s==ALL)
     else:
         for j,s in enumerate(sources):
-            start=top+j*(height+26)
-            if len(sources)>1: text(40,start-8,METHODS.get(s,s),anchor='start',bold=True)
-            for tick in range(0,101,25):
+            start=top if cluster else top+j*(height+26)
+            if not cluster and len(sources)>1: text(40,start-8,METHODS.get(s,s),anchor='start',bold=True)
+            for tick in (range(0,101,25) if not cluster or not j else []):
                 pos=start+height*(1-tick/100)
                 line(40,pos,right,pos)
                 text(33,pos+4,tick,anchor='end')
             visible=set([i for i,v in enumerate(matrix[s]) if v][::-1][::label_step])
             for i,(x,v) in enumerate(zip(centers,matrix[s])):
+                width=sizes[i]-2
+                if cluster:
+                    if missing[i]:
+                        if not j:gap(x,start,height)
+                        continue
+                    step=(sizes[i]-12)/len(sources)
+                    x+=(j-(len(sources)-1)/2)*step
+                    width=step-5
+                    if s==ALL:
+                        rect(x-width/2,bottom+3,width,label_height-4,BASELINE)
+                    for n,part in enumerate(captions[s]):
+                        offset=(n-(len(captions[s])-1)/2)*15
+                        text(x+4+offset,bottom+10,part,'white' if s==ALL else groups[s],12,
+                             anchor='end',rotate=True,bold=True)
                 if not v:
                     gap(x,start,height)
                     continue
@@ -152,8 +202,8 @@ def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, pair
                 labels=[]
                 for name,val in zip(answers,v):
                     extent=height*val/100
-                    rect(x-sizes[i]/2+1,pos,sizes[i]-2,extent,palette[name])
-                    if i in visible and val>0: labels.append((pos+extent/2,_number(val)))
+                    rect(x-width/2,pos,width,extent,palette[name])
+                    if i in visible and val>0: labels.append((pos+extent/2,data_label(val)))
                     pos+=extent
                 # Separate adjacent small labels without changing segment heights.
                 cursor=start+8
@@ -167,12 +217,15 @@ def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, pair
                     cursor=coords[k]-15
                 for yy,(_,number) in zip(coords,labels):
                     text(x,yy+4,number,'#000000',13,bold=True)
+                if cluster and s==ALL:
+                    svg.append(f'<rect x="{x-width/2:.2f}" y="{start}" width="{width:.2f}" height="{height}" fill="none" stroke="{BASELINE}" stroke-width="2.5"/>')
     svg.append('</svg>')
     encoded=base64.b64encode(''.join(svg).encode()).decode()
     names = (['Indekss'] if len(sources)==1 else [METHODS.get(s,s) for s in sources]) if index else answers
     key = legend(series_names or names,palette.values())
+    group_key='<div style="font:600 13px Arial;color:#43556C;padding-top:6px">Atbildes</div>' if cluster else ''
     return ('<div class="barometer-chart" dir="rtl" role="region" aria-label="Grafiks; ritiniet horizontāli, lai skatītu visus periodus" tabindex="0" '
             'style="width:100%;overflow-x:auto;min-width:0;scrollbar-color:#8896A6 #EDF0F4">'
-            f'<img dir="ltr" alt="Rezultātu grafiks" style="display:block;width:100%;min-width:{w}px;max-width:{max(640,w)}px;margin:0 auto;height:auto" '
-            'src="data:image/svg+xml;base64,'+encoded+'"></div>'+key+
+            f'<img dir="ltr" alt="Rezultātu grafiks{escape(": "+", ".join(sources)) if groups else ""}" style="display:block;width:100%;min-width:{w}px;max-width:{max(640,w)}px;margin:0 auto;height:auto" '
+            'src="data:image/svg+xml;base64,'+encoded+'"></div>'+group_key+key+
             '<div style="font:11px Arial;color:#637187;padding:6px 0">Datu avots: SKDS veiktas aptaujas</div>')

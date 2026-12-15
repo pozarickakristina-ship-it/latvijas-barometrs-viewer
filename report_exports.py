@@ -103,7 +103,7 @@ def workbook(items):
             for j in order:
                 name=names[j]
                 color=colors[j % len(colors)]
-                labels={'value':True,'num_format':'0','font':FONT}
+                labels={'value':True,'num_format':'0;-0;;' if index else '[>=0.5]0;[>0]0.0;;','font':FONT}
                 if trend:
                     labels['custom']=[{} if (index or i in visible) and row[j] is not None and (not stacked or row[j]!=0) else {'delete':True} for i,row in enumerate(values)]
                 if donut: labels.update(category=True,separator='\n',position='best_fit',leader_lines=True)

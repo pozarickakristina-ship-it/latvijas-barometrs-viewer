@@ -52,7 +52,7 @@ def main():
         if st.button('Aizvērt pārskatu'):
             clear_grant();st.rerun()
         from group_explorer import client_view
-        filtered=client_view(row['body'],'report_'+row['id']+'_',authorized)
+        filtered=client_view(row['body'],'report_'+row['id']+'_',authorized,original_excel=frozen_excel)
         if filtered is None:return
         views=snapshot_groups(filtered)
         position=0
@@ -70,6 +70,8 @@ def main():
                 selected=st.selectbox('Grafiks',range(len(entries)),format_func=lambda i:entries[i]['title'])
                 st.download_button('Lejupielādēt grafiku · Excel',data=lambda:download([selected]),
                                    file_name='barometrs-grafiks.xlsx',mime=MIME,on_click='ignore')
+                from barometer_png import frozen_chart,png_menu
+                png_menu(st,frozen_chart(body,entries,selected),'report_'+row['id'],authorized)
         # Keep manifests on the server; only the chosen frozen view is rendered.
         html=re.sub(r'<!--rh-(?:excel|groups)-v1:[A-Za-z0-9+/=]+-->','',body.decode('utf-8'))
         st.html(report_html(html,entries))
