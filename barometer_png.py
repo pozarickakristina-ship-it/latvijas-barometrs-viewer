@@ -65,8 +65,9 @@ def row_html(rows,palette,manual):
     lines=[]
     y=0
     for p in reversed(periods):
-        lines.extend([f'<rect width="600" height="29" y="{y}" rx="4" fill="#EBF1F6"/>',label(10,y+20,p,16,True)])
-        y+=34
+        if len(periods)>1:
+            lines.extend([f'<rect width="600" height="29" y="{y}" rx="4" fill="#EBF1F6"/>',label(10,y+20,p,16,True)])
+            y+=34
         if not any((p,g,answers[0]) in values for g in palette):
             lines.append(label(10,y+18,'Nav datu'))
             y+=32
@@ -215,7 +216,7 @@ def matrix_html(rows,palette,manual,shared='',short=None):
     """Sticky table in the report, matching scalable chart in focus mode and PNG."""
     from trend_display import months
     dates=list(dict.fromkeys(r['period'] for r in rows)) if manual else months(rows)
-    values={(r['source'],r['period']):r['value'] for r in rows}
+    values={(r.get('answer','Vērtība'),r['source'],r['period']):r['value'] for r in rows}
     hint='Tumšāks tonis — lielāks īpatsvars. Tukšs lauks — 0. Svītra — nav pieejamu datu.'
     cell=102 if any(len(p)>7 for p in dates) else 76
     width=228+cell*len(dates)
@@ -234,6 +235,8 @@ def matrix_html(rows,palette,manual,shared='',short=None):
         overflow-wrap:anywhere;white-space:normal;z-index:1;box-shadow:2px 0 4px #43556C13}
     .rh-matrix table th:first-child {z-index:3}
     .rh-matrix table td {font-weight:600;color:#142E41;line-height:1.35}
+    .rh-matrix table tr.rh-answer td:first-child {position:static;background:#E5EDF5;padding:6px 0;overflow:visible}
+    .rh-answer div {position:sticky;left:0;padding:0 6px;width:fit-content;max-width:275px;color:#294961}
     </style><div class="rh-matrix" dir="rtl" tabindex="0"><table dir="ltr"><thead><tr><th>Grupa</th>''']
     if shared:
         screen.insert(0,f'<div style="font:14px/1.45 Arial;color:#43556C;padding:6px 0 10px">{escape(shared)}</div>')
@@ -242,29 +245,67 @@ def matrix_html(rows,palette,manual,shared='',short=None):
         svg.append(f'<text x="{228+(i+.5)*cell}" y="{y+24}" font-size="14" font-weight="bold" fill="#28445D" text-anchor="middle">{escape(p)}</text>')
     y+=39
     screen.append('</tr></thead><tbody>')
-    for g,ink in palette.items():
-        name_bg='#EAF0F7' if g==ALL else '#F7F9FC'
-        name=(short or {}).get(g,g)
-        screen.append(f'<tr><td style="background:{name_bg};color:{ink}">{escape(name)}</td>')
-        parts=textwrap.wrap(name,23)
-        h=max(44,19*len(parts)+14)
-        svg.append(f'<rect y="{y}" width="226" height="{h-2}" rx="3" fill="{name_bg}"/>')
-        for j,part in enumerate(parts):
-            svg.append(label(8,y+h/2+5+(j-(len(parts)-1)/2)*19,part,14,True,ink))
-        for i,p in enumerate(dates):
-            value=values.get((g,p))
-            num='—' if value is None else data_label(value)
-            bg='#ECEFF3' if value is None else '#%02x%02x%02x'%tuple(
-                round(a+(b-a)*min(1,max(0,value/100))) for a,b in [(243,103),(248,188),(251,176)])
-            x=228+i*cell
-            screen.append(f'<td style="background:{bg}">{escape(num)}</td>')
-            svg.append(f'<rect x="{x}" y="{y}" width="{cell-2}" height="{h-2}" rx="3" fill="{bg}"/>')
-            svg.append(f'<text x="{x+cell/2}" y="{y+h/2+5}" font-size="16" text-anchor="middle" fill="#142E41" font-weight="bold">{escape(num)}</text>')
-        screen.append('</tr>')
-        y+=h
+    for answer in ordered_answers(r.get('answer','Vērtība') for r in rows):
+        if answer!='Vērtība':
+            screen.append(f'<tr class="rh-answer"><td colspan="{len(dates)+1}"><div>{escape(answer)}</div></td></tr>')
+            svg.append(f'<rect y="{y}" width="{width}" height="31" rx="3" fill="#E5EDF5"/>')
+            svg.append(label(8,y+21,answer,15,True))
+            y+=33
+        for g,ink in palette.items():
+            name_bg='#EAF0F7' if g==ALL else '#F7F9FC'
+            name=(short or {}).get(g,g)
+            screen.append(f'<tr><td style="background:{name_bg};color:{ink}">{escape(name)}</td>')
+            parts=textwrap.wrap(name,23)
+            h=max(44,19*len(parts)+14)
+            svg.append(f'<rect y="{y}" width="226" height="{h-2}" rx="3" fill="{name_bg}"/>')
+            for j,part in enumerate(parts):
+                svg.append(label(8,y+h/2+5+(j-(len(parts)-1)/2)*19,part,14,True,ink))
+            for i,p in enumerate(dates):
+                value=values.get((answer,g,p))
+                num='—' if value is None else data_label(value)
+                bg='#ECEFF3' if value is None else '#%02x%02x%02x'%tuple(
+                    round(a+(b-a)*min(1,max(0,value/100))) for a,b in [(243,103),(248,188),(251,176)])
+                x=228+i*cell
+                screen.append(f'<td style="background:{bg}">{escape(num)}</td>')
+                svg.append(f'<rect x="{x}" y="{y}" width="{cell-2}" height="{h-2}" rx="3" fill="{bg}"/>')
+                svg.append(f'<text x="{x+cell/2}" y="{y+h/2+5}" font-size="16" text-anchor="middle" fill="#142E41" font-weight="bold">{escape(num)}</text>')
+            screen.append('</tr>')
+            y+=h
     screen.append(f'</tbody></table></div><div style="font:13px/1.5 Arial;color:#475C70;padding:8px 0">{hint}</div><small>{NOTE}</small>')
     for part in textwrap.wrap(hint,max(30,width//8)):
         y+=20
         svg.append(label(8,y,part,13))
     graphic=f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{y+6}" viewBox="0 0 {width} {y+6}" font-family="Arial">'+''.join(svg)+'</svg>'
     return ''.join(screen),'<img src="data:image/svg+xml;base64,'+base64.b64encode(graphic.encode()).decode()+'">'
+
+
+
+def answer_lines(rows,palette,manual):
+    """One scale and one scroll position for all selected answer panels."""
+    from trend_display import trend_html,legend
+    answers=ordered_answers(r['answer'] for r in rows)
+    panels=[]
+    screen=[]
+    y=0
+    for answer in answers:
+        sub=[r for r in rows if r['answer']==answer]
+        chart=trend_html(sub,index=True,colors=palette,observed_only=manual,groups=palette,
+                         series_names=list(palette),bounds=(0,100),height=164)
+        root=ET.fromstring(base64.b64decode(IMAGE.search(chart)[1]))
+        width=int(root.get('width'))
+        height=int(root.get('height'))
+        screen.append(f'<div dir="ltr" style="min-width:{width}px;max-width:{max(width,640)}px;margin:0 auto 6px">'
+                      '<div style="background:#EDF3F8;position:sticky;top:0;z-index:1;padding:6px 0">'
+                      '<div style="position:sticky;left:0;width:fit-content;padding:0 10px;color:#234862;font:600 15px Arial">'
+                      f'{escape(answer)}</div></div><img alt="Dinamika pa atbildēm" style="display:block;width:100%;height:auto" '
+                      f'src="data:image/svg+xml;base64,{IMAGE.search(chart)[1]}"></div>')
+        panels.append(f'<rect y="{y}" width="{width}" height="29" rx="4" fill="#EDF3F8"/>')
+        panels.append(f'<text x="{width-12}" y="{y+20}" text-anchor="end" fill="#234862" font-weight="bold" font-size="15">{escape(answer)}</text>')
+        root.set('y',str(y+32))
+        panels.append(ET.tostring(root,encoding='unicode'))
+        y+=height+39
+    svg=f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{y}" viewBox="0 0 {width} {y}" font-family="Arial">'+''.join(panels)+'</svg>'
+    footer=legend(palette,palette.values())+'<small>'+NOTE+'</small>'
+    display=('<div dir="rtl" style="overflow:auto;max-height:510px;scrollbar-color:#879BAC #EDF2F6" tabindex="0">'
+             +''.join(screen)+'</div>'+footer)
+    return display,'<img src="data:image/svg+xml;base64,'+base64.b64encode(svg.encode()).decode()+'">'+footer

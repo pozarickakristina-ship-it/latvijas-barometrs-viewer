@@ -90,8 +90,47 @@ def data_label(value):
     return str(_number(value))
 
 
+def label_centers(targets,points,segments,top,bottom):
+    """Place a column of labels in order, avoiding markers and nearby line segments."""
+    if not targets:return []
+    low,high=math.ceil(top-7),math.floor(bottom+6)
+    step=18
+    # Occluding a data point is worse than a line or an offset from the point.
+    blocked=[0]*(high-low+2)
+    for a,b,penalty in [(p-12,p+12,10000000) for p in points]+[
+            (min(a,b)-8,max(a,b)+8,450) for a,b in segments]:
+        left=max(low,math.ceil(a))
+        right=min(high,math.floor(b))
+        if left<=right:
+            blocked[left-low]+=penalty
+            blocked[right-low+1]-=penalty
+    for j in range(1,len(blocked)):
+        blocked[j]+=blocked[j-1]
+    costs=[0]*(high-low+1)
+    parents=[]
+    for i,target in enumerate(targets):
+        best=float('inf')
+        parent=-1
+        links=[]
+        next_costs=[]
+        for j in range(len(costs)):
+            if j>=step and costs[j-step]<best:
+                parent,best=j-step,costs[j-step]
+            delta=j+low-target
+            next_costs.append((best if i else 0)+blocked[j]+delta*delta+(30 if delta>0 else 0))
+            links.append(parent)
+        costs=next_costs
+        parents.append(links)
+    j=min(range(len(costs)),key=costs.__getitem__)
+    result=[]
+    for links in reversed(parents):
+        result.append(low+j)
+        j=links[j]
+    return result[::-1]
+
+
 def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, paired=False,
-               series_names=None, observed_only=False, groups=None):
+               series_names=None, observed_only=False, groups=None, bounds=None):
     sources = list(dict.fromkeys(r['source'] for r in rows))
     answers = ordered_answers(r['answer'] for r in rows)
     series = sources if index else answers
@@ -109,6 +148,9 @@ def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, pair
     vertical = len(periods)>6 or any(len(p)>7 for p in periods) or any(missing)
     # A missing month uses a thin, labelled slot, never a zero-valued observation.
     regular = max(34 if vertical else 73,(440-21*sum(missing))/max(1,missing.count(False)))
+    if index and len(sources)>1:
+        regular=max(46,regular)
+        height=max(height,32*len(sources)+18)
     cluster = bool(groups and len(sources)>1 and not index)
     if cluster:
         captions={s:textwrap.wrap(s,20) or [s] for s in sources}
@@ -152,7 +194,7 @@ def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, pair
         nums = [v[0] for data in matrix.values() for v in data if v]
         if not nums: raise ValueError('Indeksam nav datu.')
         padding = max(2,(max(nums)-min(nums))*.16)
-        lo,hi = math.floor(min(nums)-padding),math.ceil(max(nums)+padding)
+        lo,hi = bounds or (math.floor(min(nums)-padding),math.ceil(max(nums)+padding))
         def y(v): return top+h*(hi-v)/(hi-lo)
         for tick in sorted({_number(lo+(hi-lo)*i/5) for i in range(6)}):
             line(40,y(tick),right,y(tick))
@@ -176,16 +218,21 @@ def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, pair
         for i,x in enumerate(centers):
             at_x=sorted((matrix[s][i][0],s) for s in sources if matrix[s][i])
             labels=[(v,s) for v,s in reversed(at_x) if data_label(v)]
-            slots=[]
-            for j,(v,s) in enumerate(labels):
-                offset=17 if j==len(labels)-1 and j else -9
-                slots.append(max(y(v)+offset,slots[-1]+15 if slots else top+2))
-            limit=bottom+7
-            for j in range(len(slots)-1,-1,-1):
-                slots[j]=min(limit,slots[j])
-                limit=slots[j]-15
+            segments=[]
+            for v,s in at_x:
+                for j in (i-1,i+1):
+                    if 0<=j<len(centers) and matrix[s][j]:
+                        segments.append((y(v),y(v)+(y(matrix[s][j][0])-y(v))*16/abs(centers[j]-x)))
+            slots=label_centers([y(v) for v,s in labels],[y(v) for v,s in at_x],segments,top,bottom)
             for (v,s),yy in zip(labels,slots):
-                text(x,yy,data_label(v),palette[s],13,bold=s==ALL)
+                if abs(yy-y(v))>24:
+                    side=1 if yy<y(v) else -1
+                    svg.append(f'<path d="M{x+4},{y(v)} L{x+18},{y(v)} V{yy+side*7} H{x+14}" fill="none" stroke="{palette[s]}" stroke-width="0.9"/>')
+            for (v,s),yy in zip(labels,slots):
+                if any(min(a,b)-8<=yy<=max(a,b)+8 for a,b in segments):
+                    span=8*len(data_label(v))+3
+                    rect(x-span/2,yy-7,span,14,'#FFFFFF')
+                text(x,yy+4,data_label(v),palette[s],13,bold=s==ALL)
     else:
         for j,s in enumerate(sources):
             start=top if cluster else top+j*(height+26)
