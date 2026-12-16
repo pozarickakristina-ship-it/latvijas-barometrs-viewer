@@ -1,7 +1,7 @@
 """Upgrade presentation of legacy HTML only from its own frozen, selected series."""
 import base64
 import re
-from trend_display import PASTEL, color, legend, trend_html
+from trend_display import PASTEL, color, legend, trend_html, reorder_saved_trends
 
 CHART = re.compile(r'<div class="barometer-chart"[^>]*><img [^>]+></div>')
 GRID = re.compile(r'<div class="chart-grid"><div><h3>Atbilžu dinamika · %</h3>(.*?)</div><div><h3>[^<]*</h3>(.*?)</div></div></section>',re.S)
@@ -36,7 +36,9 @@ def _distribution(original,item):
 
 
 def report_html(html,items):
-    if not items or 'class="chart-grid trends"' in html or 'class="trend-legend"' in html: return html
+    if not items:return html
+    if 'class="chart-grid trends"' in html or 'class="trend-legend"' in html:
+        return reorder_saved_trends(html,items)
     # Old single-wave snapshots include table-only index entries, without an image.
     charts=[e for e in items if e.get('trend') or not e.get('index')]
     if len(CHART.findall(html))!=len(charts): return html

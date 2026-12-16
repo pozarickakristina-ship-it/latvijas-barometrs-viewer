@@ -52,3 +52,24 @@ def test_both_methods_export_independent_stacks_and_one_joint_index():
 def test_combined_wave_does_not_create_false_gap():
     periods = ['03.2025','04–05.2025','07.2025']
     assert months([{'period':p} for p in periods]) == periods[:2]+['06.2025','07.2025']
+
+
+def test_saved_trend_reorders_the_scale_without_shuffling_values():
+    from report_exports import matrix
+    from trend_display import answer_color
+    answers=['Grūti pateikt','Nebūs mainījies','Nedaudz uzlabojies','Ievērojami uzlabojies',
+             'Drīzāk pasliktinājies','Ievērojami pasliktinājies']
+    rows=[dict(period='04.2025',source='WEB',answer=a,value=v)
+          for a,v in zip(answers,[5,35,20,10,23,7])]
+    entry=dict(data=rows,trend=True,index=False)
+    old=('<div class="barometer-chart"><img src="old"></div><div class="trend-legend">old</div>'
+         '<div>Datu avots: SKDS veiktas aptaujas</div><p>After</p>')
+    html=report_html(old,[entry])
+    assert html.endswith('<p>After</p>') and html.count('trend-legend')==1
+    order=[answers[i] for i in [3,2,1,0,4,5]]
+    assert sorted(order,key=html.index)==order
+    svg=ET.fromstring(base64.b64decode(re.search('base64,([^"]+)',html)[1]))
+    assert [t.text for t in svg.findall('{*}text') if t.get('fill')=='#000000']==['10','20','35','5','23','7']
+    assert [t.get('fill') for t in svg.findall('{*}rect')]==[answer_color(a) for a in order]
+    assert matrix(entry)[1:3]==(order,[[10,20,35,5,23,7]])
+    assert report_html(html,[entry])==html

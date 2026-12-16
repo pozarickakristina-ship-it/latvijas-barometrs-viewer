@@ -5,7 +5,7 @@ import re
 import textwrap
 import xml.etree.ElementTree as ET
 
-from trend_display import ALL, METHODS, answer_color, data_label
+from trend_display import ALL, METHODS, answer_color, data_label, ordered_answers
 
 NOTE = 'Datu avots: SKDS veiktas aptaujas'
 IMAGE = re.compile(r'src="data:image/svg\+xml;base64,([A-Za-z0-9+/=]+)"')
@@ -24,7 +24,7 @@ def single_html(item, palette):
     values={(r['source'],r['answer']):r['value'] for r in rows}
     lines=[]
     y=4
-    for a in dict.fromkeys(r['answer'] for r in rows):
+    for a in ordered_answers(r['answer'] for r in rows):
         if dist:
             for part in textwrap.wrap(a,66):
                 y+=20
@@ -58,7 +58,7 @@ def single_html(item, palette):
 def row_html(rows,palette,manual):
     """Keep long group names horizontal and use colour only for answers in the bars."""
     from trend_display import months,legend
-    answers=list(dict.fromkeys(r['answer'] for r in rows))
+    answers=ordered_answers(r['answer'] for r in rows)
     colors=[answer_color(a) for a in answers]
     values={(r['period'],r['source'],r['answer']):r['value'] for r in rows}
     periods=list(dict.fromkeys(r['period'] for r in rows)) if manual else months(rows)
@@ -95,7 +95,7 @@ def row_html(rows,palette,manual):
                         small.append((x+w/2,num))
                 x+=w
             if g==ALL:
-                lines.append(f'<rect x="4" y="{y}" width="592" height="31" fill="none" stroke="{ink}" stroke-width="2"/>')
+                lines.append(f'<rect x="4" y="{y}" width="592" height="31" fill="none" stroke="{ink}" stroke-width="1"/>')
             y+=31
             last=-30
             for i,(center,num) in enumerate(small):
@@ -164,7 +164,8 @@ def frozen_chart(body,entries,selected):
     methods=list(dict.fromkeys(METHODS.get(r['source'],r['source']) for r in rows))
     subtitle=' · '.join(methods+[dates[0] if len(dates)==1 else dates[0]+' – '+dates[-1]])
     fragment=html[images[i].start():images[i+1].start() if i+1<len(images) else len(html)]
-    return fragment,e['title'],subtitle
+    from trend_display import saved_trend
+    return saved_trend(e) or fragment,e['title'],subtitle
 
 
 def focus_chart(st,chart,key,authorize=None):
@@ -181,33 +182,17 @@ def focus_chart(st,chart,key,authorize=None):
         source=IMAGE.search(html)[1]
         svg=ET.fromstring(base64.b64decode(source,validate=True))
         _,_,width,height=map(float,svg.attrib['viewBox'].split())
-        st.html("""<style>
-        div[role="dialog"]:has(.rh-full-chart) {width:98vw!important;max-width:98vw!important;
-            height:96dvh!important;max-height:96dvh!important;margin:2dvh auto!important;background:white}
-        .rh-full-chart {font:14px Arial;color:#24374C}
-        .rh-full-chart .rh-scroll {overflow:auto;max-height:calc(96dvh - 260px);
-            min-height:130px;scrollbar-color:#8194AB #EDF1F6}
-        .rh-full-chart .rh-key {display:flex;flex-wrap:wrap;gap:6px 20px;margin-top:12px}
-        .rh-full-chart .rh-key span {display:flex;align-items:center;gap:7px}
-        .rh-full-chart .rh-key i {flex:none;width:12px;height:12px;border-radius:3px}
-        </style>""")
-        st.html('<div style="font:600 19px Arial;color:#10263F">'+escape(title)+'</div>'
-                '<div style="font:14px Arial;color:#43556C;padding-top:5px">'+escape(subtitle)+'</div>')
-        scales=['Ietilpināt','75%','100%','125%','150%','200%']
-        zoom=st.segmented_control('Mērogs',scales,default='100%',key=key+'_scale',label_visibility='collapsed')
-        # 100% fills the available page for a short graph, preserving long charts' natural size.
-        if not zoom or zoom==scales[0]:
-            size='width:100%;height:auto;max-height:calc(96dvh - 265px);object-fit:contain'
-        else:
-            ratio=int(zoom[:-1])/100
-            natural=max(width,min(width*500/height,1050))
-            size=f'width:max({natural*ratio:.1f}px,{ratio*100:.1f}%);max-width:none;height:auto'
+        from chart_zoom import focus_component
         colors=re.findall(r'background:(#[A-Fa-f0-9]{6})"></span>([^<]+)</div>',html)
-        legend=''.join(f'<span><i style="background:{color}"></i>{escape(unescape(name))}</span>' for color,name in colors)
-        st.html(f'<div class="rh-full-chart"><div class="rh-scroll" tabindex="0" dir="rtl">'
-                f'<img dir="ltr" alt="{escape(title)}" style="display:block;margin:auto;{size}" '
-                f'src="data:image/svg+xml;base64,{source}"></div><div class="rh-key">{legend}</div>'
-                f'<small>{NOTE if NOTE not in "".join(svg.itertext()) else ""}</small></div>')
+        st.html("""<style>
+        div[role="dialog"]:has(.st-key-rh_zoom) {width:98vw!important;max-width:98vw!important;
+            height:96dvh!important;max-height:96dvh!important;margin:2dvh auto!important;background:white}
+        </style>""")
+        with st.container(key='rh_zoom'):
+            focus_component()(key=key+'_detail',data=dict(
+                title=title,subtitle=subtitle,image=source,width=width,height=height,
+                legend=[(color,unescape(name)) for color,name in colors],
+                note=NOTE if NOTE not in ''.join(svg.itertext()) else ''))
     show()
 
 
@@ -224,3 +209,62 @@ def png_menu(st,chart,key,authorize=None):
             st.download_button(title,lambda t=transparent:download(t),
                                file_name='barometrs-'+('caurspidigs' if transparent else 'balts')+'.png',
                                mime='image/png',key=key+'_png_'+str(transparent),on_click='ignore')
+
+
+def matrix_html(rows,palette,manual,shared='',short=None):
+    """Sticky table in the report, matching scalable chart in focus mode and PNG."""
+    from trend_display import months
+    dates=list(dict.fromkeys(r['period'] for r in rows)) if manual else months(rows)
+    values={(r['source'],r['period']):r['value'] for r in rows}
+    hint='Tumšāks tonis — lielāks īpatsvars. Tukšs lauks — 0. Svītra — nav pieejamu datu.'
+    cell=102 if any(len(p)>7 for p in dates) else 76
+    width=228+cell*len(dates)
+    svg=[]
+    y=0
+    for part in textwrap.wrap(shared,width=max(28,width//9)):
+        y+=19
+        svg.append(label(8,y,part,14,False,'#43556C'))
+    svg.append(label(8,y+24,'Grupa',15,True))
+    screen=['''<style>
+    .rh-matrix {max-height:405px;overflow:auto;scrollbar-color:#879BAC #EDF2F6}
+    .rh-matrix table {width:100%;border-spacing:0;border-collapse:separate!important;font:14px Arial}
+    .rh-matrix table :is(th,td) {border:1px solid white!important;text-align:center;padding:9px 6px}
+    .rh-matrix table th {background:#EEF3F8;color:#28445D;font-size:13px;white-space:nowrap;position:sticky;top:0;z-index:2}
+    .rh-matrix table :is(th,td):first-child {text-align:left;left:0;position:sticky;min-width:132px;max-width:215px;
+        overflow-wrap:anywhere;white-space:normal;z-index:1;box-shadow:2px 0 4px #43556C13}
+    .rh-matrix table th:first-child {z-index:3}
+    .rh-matrix table td {font-weight:600;color:#142E41;line-height:1.35}
+    </style><div class="rh-matrix" dir="rtl" tabindex="0"><table dir="ltr"><thead><tr><th>Grupa</th>''']
+    if shared:
+        screen.insert(0,f'<div style="font:14px/1.45 Arial;color:#43556C;padding:6px 0 10px">{escape(shared)}</div>')
+    for i,p in enumerate(dates):
+        screen.append(f'<th>{escape(p)}</th>')
+        svg.append(f'<text x="{228+(i+.5)*cell}" y="{y+24}" font-size="14" font-weight="bold" fill="#28445D" text-anchor="middle">{escape(p)}</text>')
+    y+=39
+    screen.append('</tr></thead><tbody>')
+    for g,ink in palette.items():
+        name_bg='#EAF0F7' if g==ALL else '#F7F9FC'
+        name=(short or {}).get(g,g)
+        screen.append(f'<tr><td style="background:{name_bg};color:{ink}">{escape(name)}</td>')
+        parts=textwrap.wrap(name,23)
+        h=max(44,19*len(parts)+14)
+        svg.append(f'<rect y="{y}" width="226" height="{h-2}" rx="3" fill="{name_bg}"/>')
+        for j,part in enumerate(parts):
+            svg.append(label(8,y+h/2+5+(j-(len(parts)-1)/2)*19,part,14,True,ink))
+        for i,p in enumerate(dates):
+            value=values.get((g,p))
+            num='—' if value is None else data_label(value)
+            bg='#ECEFF3' if value is None else '#%02x%02x%02x'%tuple(
+                round(a+(b-a)*min(1,max(0,value/100))) for a,b in [(243,103),(248,188),(251,176)])
+            x=228+i*cell
+            screen.append(f'<td style="background:{bg}">{escape(num)}</td>')
+            svg.append(f'<rect x="{x}" y="{y}" width="{cell-2}" height="{h-2}" rx="3" fill="{bg}"/>')
+            svg.append(f'<text x="{x+cell/2}" y="{y+h/2+5}" font-size="16" text-anchor="middle" fill="#142E41" font-weight="bold">{escape(num)}</text>')
+        screen.append('</tr>')
+        y+=h
+    screen.append(f'</tbody></table></div><div style="font:13px/1.5 Arial;color:#475C70;padding:8px 0">{hint}</div><small>{NOTE}</small>')
+    for part in textwrap.wrap(hint,max(30,width//8)):
+        y+=20
+        svg.append(label(8,y,part,13))
+    graphic=f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{y+6}" viewBox="0 0 {width} {y+6}" font-family="Arial">'+''.join(svg)+'</svg>'
+    return ''.join(screen),'<img src="data:image/svg+xml;base64,'+base64.b64encode(graphic.encode()).decode()+'">'

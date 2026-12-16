@@ -2,7 +2,7 @@
 from io import BytesIO
 import math
 import re
-from trend_display import METHODS, answer_color, months
+from trend_display import METHODS, answer_color, months, ordered_answers
 import xlsxwriter
 
 SOURCE_NOTE = 'Datu avots: SKDS veiktas aptaujas'
@@ -16,7 +16,7 @@ def ordinal(period):
 def matrix(item):
     rows = item['data']
     if not rows: raise ValueError('Grafikam nav datu.')
-    answers = list(dict.fromkeys(r['answer'] for r in rows))
+    answers = ordered_answers(r['answer'] for r in rows)
     sources = list(dict.fromkeys(r['source'] for r in rows))
     periods = sorted(set(r['period'] for r in rows), key=ordinal)
     keys = [(r['period'], r['source'], r['answer']) for r in rows]

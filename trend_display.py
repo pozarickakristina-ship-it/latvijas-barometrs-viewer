@@ -10,21 +10,36 @@ import unicodedata
 METHODS = {'WEB':'Interneta aptauja', 'PAPI':'Tiešās intervijas'}
 LINES = {'WEB':'#3267A8', 'PAPI':'#9061A6'}
 ALL = 'Visi respondenti'
-BASELINE = '#10263F'
+BASELINE = '#596F87'
 PASTEL = {'#087F73':'#65B7A8', '#58A494':'#AED9CD', '#BAC3CF':'#D7DEE6',
           '#D17F8A':'#EDB9C0', '#B84457':'#D98494', '#969BA3':'#B9BDC4'}
 
 
-def answer_color(answer):
+def answer_rank(answer):
+    """Order the Barometer scale for display, independently of storage and scoring."""
     s = ''.join(c for c in unicodedata.normalize('NFD',answer.casefold()) if not unicodedata.combining(c))
-    if any(w in s for w in ('gruti','nezinu','nav atbildes')): return '#B9BDC4'
-    if any(w in s for w in ('viduvej','nemain','nebus main','neitral','ne pozitiv')): return '#D7DEE6'
+    if any(w in s for w in ('gruti','nezinu','nav atbildes')): return 3
+    if any(w in s for w in ('viduvej','nemain','nebus main','neitral','ne pozitiv')): return 2
     soft = 'nedaudz' in s or 'drizak' in s
     if any(w in s for w in ('nepareiz','neapmier','negativ','slikt','paslikt')):
-        return '#EDB9C0' if soft else '#D98494'
+        return 4 if soft else 5
     if any(w in s for w in ('pareiz','apmier','pozitiv','lab','uzlab')):
-        return '#AED9CD' if soft else '#65B7A8'
-    return '#A0B1C6'
+        return 1 if soft else 0
+    return None
+
+
+def ordered_answers(values):
+    names=list(dict.fromkeys(values))
+    ranks={name:answer_rank(name) for name in names}
+    if None in ranks.values():
+        return names
+    return sorted(names,key=ranks.get)
+
+
+def answer_color(answer):
+    rank=answer_rank(answer)
+    if rank is None:return '#A0B1C6'
+    return ('#65B7A8','#AED9CD','#D7DEE6','#B9BDC4','#EDB9C0','#D98494')[rank]
 
 
 def color(key, custom, index=False):
@@ -78,7 +93,7 @@ def data_label(value):
 def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, paired=False,
                series_names=None, observed_only=False, groups=None):
     sources = list(dict.fromkeys(r['source'] for r in rows))
-    answers = list(dict.fromkeys(r['answer'] for r in rows))
+    answers = ordered_answers(r['answer'] for r in rows)
     series = sources if index else answers
     palette = {s:color(s,colors or {},index) for s in series}
     periods = list(dict.fromkeys(r['period'] for r in rows)) if observed_only else months(rows)
@@ -152,9 +167,9 @@ def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, pair
                     prev=None
                     continue
                 pos=y(v[0])
-                if prev: line(*prev,x,pos,palette[s],4 if reference else 2.5)
+                if prev: line(*prev,x,pos,palette[s],2.2 if reference else 2.5)
                 if reference:
-                    svg.append(f'<rect x="{x-4.5:.2f}" y="{pos-4.5:.2f}" width="9" height="9" fill="{BASELINE}" stroke="white" stroke-width="1"/>')
+                    svg.append(f'<rect x="{x-3.5:.2f}" y="{pos-3.5:.2f}" width="7" height="7" fill="{BASELINE}" stroke="white" stroke-width="1"/>')
                 else:
                     svg.append(f'<circle cx="{x:.2f}" cy="{pos:.2f}" r="3.3" fill="{palette[s]}"/>')
                 prev=(x,pos)
@@ -190,10 +205,10 @@ def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, pair
                     x+=(j-(len(sources)-1)/2)*step
                     width=step-5
                     if s==ALL:
-                        rect(x-width/2,bottom+3,width,label_height-4,BASELINE)
+                        rect(x-width/2,bottom+3,width,label_height-4,'#EDF2F7')
                     for n,part in enumerate(captions[s]):
                         offset=(n-(len(captions[s])-1)/2)*15
-                        text(x+4+offset,bottom+10,part,'white' if s==ALL else groups[s],12,
+                        text(x+4+offset,bottom+10,part,groups[s],12,
                              anchor='end',rotate=True,bold=True)
                 if not v:
                     gap(x,start,height)
@@ -218,7 +233,7 @@ def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, pair
                 for yy,(_,number) in zip(coords,labels):
                     text(x,yy+4,number,'#000000',13,bold=True)
                 if cluster and s==ALL:
-                    svg.append(f'<rect x="{x-width/2:.2f}" y="{start}" width="{width:.2f}" height="{height}" fill="none" stroke="{BASELINE}" stroke-width="2.5"/>')
+                    svg.append(f'<rect x="{x-width/2:.2f}" y="{start}" width="{width:.2f}" height="{height}" fill="none" stroke="{BASELINE}" stroke-width="1"/>')
     svg.append('</svg>')
     encoded=base64.b64encode(''.join(svg).encode()).decode()
     names = (['Indekss'] if len(sources)==1 else [METHODS.get(s,s) for s in sources]) if index else answers
@@ -229,3 +244,36 @@ def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, pair
             f'<img dir="ltr" alt="Rezultātu grafiks{escape(": "+", ".join(sources)) if groups else ""}" style="display:block;width:100%;min-width:{w}px;max-width:{max(640,w)}px;margin:0 auto;height:auto" '
             'src="data:image/svg+xml;base64,'+encoded+'"></div>'+group_key+key+
             '<div style="font:11px Arial;color:#637187;padding:6px 0">Datu avots: SKDS veiktas aptaujas</div>')
+
+
+def saved_trend(item):
+    """Render a misordered percentage series only from the recipient's frozen values."""
+    if not item.get('trend') or item.get('index') or item.get('compare'):
+        return None
+    rows=item.get('data') or []
+    names=list(dict.fromkeys(r['answer'] for r in rows))
+    if names==ordered_answers(names):
+        return None
+    return trend_html(rows,colors=item.get('colors'),label_step=item.get('label_step',1))
+
+
+def reorder_saved_trends(html,entries):
+    """Replace the image and its own legend as one unit. Leave all other blocks alone."""
+    charts=[e for e in entries if e.get('trend') or not e.get('index')]
+    markers=list(re.finditer('<div class="barometer-chart"',html))
+    if len(markers)!=len(charts):
+        return html
+    footer='Datu avots: SKDS veiktas aptaujas</div>'
+    pieces=[]
+    cursor=0
+    for i,entry in enumerate(charts):
+        start=markers[i].start()
+        limit=markers[i+1].start() if i+1<len(charts) else len(html)
+        end=html.find(footer,start,limit)
+        if end<0 or html.find('class="trend-legend"',start,end)<0:
+            continue
+        replacement=saved_trend(entry)
+        if replacement:
+            pieces.extend([html[cursor:start],replacement])
+            cursor=end+len(footer)
+    return ''.join(pieces)+html[cursor:]
