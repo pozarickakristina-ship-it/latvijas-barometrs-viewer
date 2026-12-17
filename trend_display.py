@@ -130,7 +130,7 @@ def label_centers(targets,points,segments,top,bottom):
 
 
 def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, paired=False,
-               series_names=None, observed_only=False, groups=None, bounds=None):
+               series_names=None, observed_only=False, groups=None, bounds=None, shared_gaps=None):
     sources = list(dict.fromkeys(r['source'] for r in rows))
     answers = ordered_answers(r['answer'] for r in rows)
     series = sources if index else answers
@@ -145,18 +145,19 @@ def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, pair
         return nums
     matrix = {s:[values(s,p) for p in periods] for s in sources}
     missing = [all(matrix[s][i] is None for s in sources) for i in range(len(periods))]
-    vertical = len(periods)>6 or any(len(p)>7 for p in periods) or any(missing)
+    gaps = missing if shared_gaps is None else [p in shared_gaps for p in periods]
+    vertical = len(periods)>6 or any(len(p)>7 for p in periods) or any(gaps)
     # A missing month uses a thin, labelled slot, never a zero-valued observation.
-    regular = max(34 if vertical else 73,(440-21*sum(missing))/max(1,missing.count(False)))
+    regular = max(34 if vertical else 73,(440-21*sum(gaps))/max(1,gaps.count(False)))
     if index and len(sources)>1:
-        regular=max(46,regular)
+        regular=max(36 if len(periods)<=12 else 46,regular)
         height=max(height,32*len(sources)+18)
     cluster = bool(groups and len(sources)>1 and not index)
     if cluster:
         captions={s:textwrap.wrap(s,20) or [s] for s in sources}
         label_height=max(100 if any(missing) else 0,10+max(len(z) for parts in captions.values() for z in parts)*8)
         regular=max(len(sources)*max(43,15*max(map(len,captions.values()))+6)+14,regular)
-    sizes = [21 if gap else regular for gap in missing]
+    sizes = [21 if gap else regular for gap in gaps]
     x = 40
     centers = []
     for width in sizes:
@@ -283,12 +284,13 @@ def trend_html(rows, *, index=False, colors=None, label_step=1, height=240, pair
                     svg.append(f'<rect x="{x-width/2:.2f}" y="{start}" width="{width:.2f}" height="{height}" fill="none" stroke="{BASELINE}" stroke-width="1"/>')
     svg.append('</svg>')
     encoded=base64.b64encode(''.join(svg).encode()).decode()
+    min_width=min(410,w) if groups and not cluster and len(periods)<=12 else w
     names = (['Indekss'] if len(sources)==1 else [METHODS.get(s,s) for s in sources]) if index else answers
     key = legend(series_names or names,palette.values())
     group_key='<div style="font:600 13px Arial;color:#43556C;padding-top:6px">Atbildes</div>' if cluster else ''
     return ('<div class="barometer-chart" dir="rtl" role="region" aria-label="Grafiks; ritiniet horizontāli, lai skatītu visus periodus" tabindex="0" '
             'style="width:100%;overflow-x:auto;min-width:0;scrollbar-color:#8896A6 #EDF0F4">'
-            f'<img dir="ltr" alt="Rezultātu grafiks{escape(": "+", ".join(sources)) if groups else ""}" style="display:block;width:100%;min-width:{w}px;max-width:{max(640,w)}px;margin:0 auto;height:auto" '
+            f'<img dir="ltr" alt="Rezultātu grafiks{escape(": "+", ".join(sources)) if groups else ""}" style="display:block;width:100%;min-width:{min_width}px;max-width:{max(640,w)}px;margin:0 auto;height:auto" '
             'src="data:image/svg+xml;base64,'+encoded+'"></div>'+group_key+key+
             '<div style="font:11px Arial;color:#637187;padding:6px 0">Datu avots: SKDS veiktas aptaujas</div>')
 

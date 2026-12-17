@@ -16,7 +16,7 @@ LINES = 'Līnijas pa atbildēm'
 def view_label(mode):
     # Keep stored view IDs compatible with already issued reports.
     return {'Kopējais atbilžu sadalījums':'Jaunākā aptauja',
-            'Atbilžu dinamika':'Dinamika · stabiņi','Grupas rindās':'Dinamika · joslas',
+            'Atbilžu dinamika':'Dinamika pa grupām','Grupas rindās':'Dinamika · joslas',
             MATRIX:'Tabula pa atbildēm','Izvēlētās atbildes dinamika':'Atbilžu summa',
             'Izvēlētās atbildes':'Atbilžu summa'}.get(mode,mode)
 MIN_N = 30
@@ -275,63 +275,108 @@ def categories(options):
     return {f'{k}: {v}':{k:[v]} for k,values in options.items() for v in values}
 
 
-def pick_groups(st, options, key, start, titles):
-    names = [k for k in COMMON if options.get(k)] + [k for k in options if k not in COMMON and options[k]]
-    root = key+'cut_'
-    def reset():
-        for k in list(st.session_state):
-            if k.startswith(root):
-                del st.session_state[k]
-        st.session_state[root+'reset']=True
-    initial = start.get('filters',[{}])
-    presets = st.session_state.setdefault(key+'saved', [])
-    seed = initial + [f for groups in start.get('overrides',{}).values() for f in groups]
-    left,right=st.columns([5,1],vertical_alignment='bottom')
-    picked = left.multiselect('Pazīmes pie grafikiem', names, key=root+'fields',
-                               format_func=lambda k:dimension_title(k,titles),
-                               placeholder='Visas pamata pazīmes · izvēlieties, lai saīsinātu sarakstu',
-                               help='Šeit izvēlas pieejamās pazīmes, nevis respondentus. Detalizēto tautību var pievienot šeit.')
-    right.button('Atiestatīt',key=key+'clear',on_click=reset)
-    standard=[k for k in names if k!='Tautība' or 'Tautība (grupēta)' not in names
-              or any(k in f for f in seed)]
-    allowed = {k:options[k] for k in picked or names}
-    options = {k:options[k] for k in picked or standard}
+def filter_signature(f):
+    return tuple(sorted((k,tuple(sorted(v))) for k,v in f.items()))
+
+
+def group_catalog(options,filters):
+    """Offer prior combinations first, once per set of conditions."""
     values=categories(options)
-    catalog={ALL:{},**values}
-    for f in seed+presets:
-        if f and all(k in allowed and set(vals).issubset(allowed[k]) for k,vals in f.items()):
-            catalog.setdefault(describe(f),f)
-    def remember():
-        f={}
-        for choice in st.session_state.get(root+'builder',[]):
-            for k,vals in values[choice].items():
-                f.setdefault(k,[]).extend(vals)
-        if f:
-            if f not in presets:
-                presets.append(f)
-            chosen=st.session_state.setdefault(root+'groups',[])
-            if describe(f) not in chosen:
-                st.session_state[root+'groups'] = chosen+[describe(f)]
-            st.session_state[root+'builder']=[]
-    col,add=st.columns([3,1],vertical_alignment='bottom')
-    defaults=[describe(f) for f in initial if describe(f) in catalog] if initial!=[{}] else []
-    selected = col.multiselect('Grupas visiem grafikiem',list(catalog),key=root+'groups',
-                               format_func=lambda s:option_title(s,catalog,titles),
-                               default=defaults if root+'groups' not in st.session_state and not st.session_state.get(root+'reset') else None,
-                               placeholder='Visi respondenti',help='Katra izvēle ir atsevišķa grupa. Piemēram, atlasiet “Visi respondenti” un “Reģions: Rīga”.')
-    with add.popover('Izveidot grupu',width='stretch'):
-        st.markdown('**Apvienot vairākus nosacījumus**')
-        st.caption('Piemēram: vīrieši, 18–24 gadi, Latgale. Vienas pazīmes vērtības apvieno, pārējiem nosacījumiem jāizpildās reizē.')
-        builder = st.multiselect('Grupas nosacījumi',list(values),key=root+'builder',
-                                 format_func=lambda s:option_title(s,catalog,titles),
-                                 placeholder='Meklējiet pazīmi vai vērtību')
-        st.button('Pievienot grupu',key=key+'save',on_click=remember,disabled=not builder)
-    st.caption('Lai mainītu tikai vienu grafiku, izvēlieties grupas pie jautājuma. Katra grupa būs atsevišķa līnija vai stabiņš.')
-    return [catalog[x] for x in selected if x in catalog] or [{}], catalog, picked, options, allowed
+    catalog={ALL:{}}
+    seen={filter_signature({})}
+    for f in filters:
+        sig=filter_signature(f)
+        if sig not in seen and all(k in options and v and set(v).issubset(options[k]) for k,v in f.items()):
+            catalog[describe(f)]=f
+            seen.add(sig)
+    catalog.update(values)
+    return catalog
+
+
+def name_keys(filters,catalog):
+    lookup={filter_signature(f):k for k,f in catalog.items()}
+    return list(dict.fromkeys(lookup[s] for f in filters if (s:=filter_signature(f)) in lookup))
+
+
+def set_report_groups(state,root):
+    # A new report-wide selection explicitly replaces all question overrides.
+    state[root+'reset']=True
+    for k in list(state):
+        if k.startswith(root+'local_'):
+            del state[k]
+
+
+def pick_groups(st, options, key, start, titles):
+    root=key+'cut_'
+    state=st.session_state
+    options={k:options[k] for k in dict.fromkeys((*COMMON,*options)) if options.get(k)}
+    initial=start.get('filters') or [{}]
+    seed=initial+[f for groups in start.get('overrides',{}).values() for f in groups]
+    saved=state.setdefault(key+'saved',[])
+    pending=state.pop(root+'pending',None)
+    if pending:
+        target,groups=pending
+        valid=group_catalog(options,saved+groups)
+        saved[:]=[f for f in valid.values() if len(f)>1 or any(len(v)>1 for v in f.values())]
+    catalog=group_catalog(options,saved+seed)
+    if pending:
+        names=name_keys(groups,catalog)
+        if target:
+            state[root+'local_'+target]=names
+        else:
+            set_report_groups(state,root)
+            state[root+'groups']=names
+    def select(names):
+        set_report_groups(state,root)
+        state[root+'groups']=names
+    def changed():
+        set_report_groups(state,root)
+    group_key=root+'groups'
+    if group_key in state:
+        valid=[x for x in state[group_key] if x in catalog]
+        if valid!=state[group_key]:
+            state[group_key]=valid
+    defaults=name_keys(initial,catalog) if initial!=[{}] else []
+    local_count=sum(bool(state[k]) for k in state if k.startswith(root+'local_'))
+    if not state.get(root+'reset'):
+        local_count+=sum(bool(v) for q,v in start.get('overrides',{}).items() if root+'local_'+q not in state)
+    if local_count:
+        st.caption(f'Atsevišķa atlase: {local_count} · Mainot kopējo atlasi, tā aizstās arī atsevišķo.')
+    st.caption('Katra izvēle ir atsevišķa grupa. Lai apvienotu vairākas pazīmes, izvēlieties “Veidot grupu”.')
+    left,right=st.columns([3.5,1.2],vertical_alignment='bottom')
+    selected=left.multiselect('Grupas visiem grafikiem',list(catalog),key=group_key,
+                default=None if group_key in state else defaults,
+                format_func=lambda s:option_title(s,catalog,titles),on_change=changed,
+                placeholder='Visi respondenti · meklējiet gatavu grupu',
+                help='Katra izvēle ir atsevišķa grupa. Lai apvienotu pazīmes vienā grupā, spiediet “Veidot grupu”.')
+    filters=[catalog[x] for x in selected if x in catalog] or [{}]
+    history=state.setdefault(root+'history',[])
+    if filters!=[{}]:
+        history[:]=[filters]+[g for g in history if g!=filters][:3]
+    if right.button('Veidot grupu',icon=':material/add:',type='primary',key=key+'create_group',width='stretch'):
+        group_dialog(st,key,options,titles,catalog,filters)
+    with st.container(horizontal=True,vertical_alignment='center',gap='small'):
+        st.caption('Ātrā izvēle',width='content')
+        st.button(ALL,key=key+'clear',on_click=select,args=([],),disabled=filters==[{}] and not local_count)
+        for k in ('Dzimums','Tautība (grupēta)','Reģions'):
+            if k in options and 1<len(options[k])<=8:
+                names=[f'{k}: {v}' for v in options[k]]
+                title=' / '.join(options[k]) if len(names)==2 else dimension_title(k,titles)
+                st.button(title,key=root+'quick_'+k,on_click=select,args=(names,),
+                          help='Salīdzināt visā pārskatā: '+', '.join(options[k]))
+        recent=[g for g in history if g!=filters and len(name_keys(g,catalog))==len(g)]
+        if recent:
+            with st.popover('Nesenās atlases',icon=':material/history:'):
+                for i,groups in enumerate(recent):
+                    st.button(' / '.join(names_for(groups)),key=root+'recent_'+str(i),on_click=select,
+                              args=(name_keys(groups,catalog),),width='stretch')
+    return filters,catalog,options
 
 
 def option_title(s,catalog,titles):
     f=catalog.get(s,{})
+    if len(f)>1 or any(len(v)>1 for v in f.values()):
+        return names_for([f])[0]
     return ' · '.join(dimension_title(k,titles)+': '+', '.join(v) for k,v in f.items()) or s
 
 def caption(q, metric):
@@ -402,6 +447,9 @@ def draw_item(st, item, method, key, authorize):
     if item.get('matrix'):
         from barometer_png import matrix_html
         screen,html=matrix_html(rows,palette,item['manual'],*matrix_labels(item['groups']))
+    elif item.get('panels'):
+        from barometer_png import group_distributions
+        screen,html=group_distributions(rows,palette,item['manual'],*matrix_labels(item['groups']))
     elif item.get('separate'):
         from barometer_png import answer_lines
         screen,html=answer_lines(rows,palette,item['manual'])
@@ -413,7 +461,7 @@ def draw_item(st, item, method, key, authorize):
                         series_names=None if dist else groups,groups=palette)
     else:
         html=single_html(item,palette)
-    st.html(screen if item.get('matrix') or item.get('separate') else html)
+    st.html(screen if item.get('matrix') or item.get('separate') or item.get('panels') else html)
     latest_rows={r['source']:r for r in rows if r['period']==latest}
     with st.expander('Skaitļi un respondentu skaits'):
         if any(r['n'] is None for r in rows):
@@ -454,6 +502,11 @@ def report_rail(st, tag, links):
       .st-key-frame_{tag} [data-testid="stColumn"]:has(.st-key-rail_{tag}) {{flex:1 1 100%;min-width:100%}}
       .st-key-frame_{tag} [data-testid="stHorizontalBlock"]:has(.st-key-rail_{tag}) {{flex-wrap:wrap}}
       .st-key-rail_{tag} nav {{flex-direction:row;gap:6px;padding:3px}}
+    }}
+    @media(max-width:1060px) {{
+      .st-key-frame_{tag} [class*="st-key-duo_"] [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {{
+         flex:1 1 100%;min-width:100%;
+      }}
     }}</style>""")
     with st.container(key='frame_'+tag):
         left,right=st.columns([1,8])
@@ -481,142 +534,113 @@ def comparison_groups(options,axis,values,common):
     return [{axis:[v],**shared} for v in values]
 
 
-def combination_panel(st,key,q,dim,allowed,titles,local_key,selected,filters):
-    root=key+'cut_mix_'+q+'_'
-    panel=st.expander('Kombinēt pazīmes · veidot savu grupu',key=root+'open',on_change='rerun')
-    # Mount fields only on first use; then keep them alive while editing other charts.
-    if not panel.open and not st.session_state.get(root+'used'):
-        return
-    st.session_state[root+'used']=True
-    with panel:
-        st.caption('Pievienojiet tik pazīmju, cik vajag. Starp laukiem ir “un”, viena lauka vērtībām — “vai”. Lai salīdzinātu grupas, izvēlieties vairākas vērtības vienā laukā.')
-        def title(k):
-            return dimension_title(k,titles)
-        common=['Dzimums','Vecuma grupa','Reģions','Nodarbinātības sektors',
-                'Tautība (grupēta)' if 'Tautība (grupēta)' in allowed else 'Tautība','Pilsonība']
-        fields=[k for k in common if k in allowed]
-        if not fields:
-            fields.append(dim)
-        # Keep a stable order while the user changes quick filters.
-        remaining=[k for k in allowed if k not in fields]
-        if remaining:
-            extra=st.multiselect('Pievienot citas pazīmes',remaining,key=root+'extra',
-                                 format_func=title,placeholder='Piemēram, izglītība vai sarunvaloda')
-            fields.extend(extra)
-        chosen={}
-        for offset in range(0,len(fields),2):
-            for col,k in zip(st.columns(2),fields[offset:offset+2]):
-                vs=col.multiselect(title(k),allowed[k],key=root+'by_'+k,placeholder='Visas vērtības')
-                if vs:
-                    chosen[k]=vs
-        many=[k for k,v in chosen.items() if len(v)>1]
-        split=None
-        if many:
-            split=st.radio('Kā veidot grupas?',many+[''],horizontal=True,
-                           format_func=lambda k:('Salīdzināt: '+title(k)) if k else 'Apvienot vienā grupā',
-                           key=root+'split')
-        groups=[]
-        if split:
-            groups=comparison_groups(allowed,split,chosen[split],
-                [f'{k}: {v}' for k,values in chosen.items() if k!=split for v in values])
-        elif chosen:
-            groups=[chosen]
-        if groups:
-            st.caption(f'Atlasītās pazīmes: {len(chosen)} · Grupas grafikā: {len(groups)}')
-            shared,short=matrix_labels(groups)
-            if shared:
-                st.caption('Kopīgie nosacījumi · '+shared)
-            st.html('<div style="display:flex;flex-wrap:wrap;gap:6px">'+''.join(
-                '<span style="font:600 14px Arial;color:#17576A;background:#E6F3F3;border-radius:6px;padding:6px 10px">'+
-                escape(short.get(name,name))+'</span>' for name in names_for(groups))+'</div>')
-        def apply(append,everywhere=False):
-            saved=st.session_state.setdefault(key+'saved',[])
-            names=list(selected or [describe(f) for f in filters]) if append else []
-            for f in groups:
-                match=next((x for x in saved if x==f),None)
-                if match is None:
-                    saved.append(f)
-                label=describe(match or f)
-                if label not in names:
-                    names.append(label)
-            if everywhere:
-                st.session_state[key+'cut_groups']=names
-                st.session_state[key+'cut_reset']=True
-                for widget in list(st.session_state):
-                    if widget.startswith(key+'cut_local_'):
-                        st.session_state[widget]=[]
-            else:
-                st.session_state[local_key]=names
-        def clear():
-            for k in list(st.session_state):
-                if k.startswith(root+'by_') or k==root+'extra':
-                    st.session_state[k]=[]
-            st.session_state.pop(root+'split',None)
-        x,y,all_charts,z=st.columns([1.2,1.6,1.4,1])
-        x.button('Rādīt grafikā',on_click=apply,args=(False,),key=root+'show',
-                 type='primary',disabled=not groups,width='stretch')
-        y.button('Pievienot esošajām grupām',on_click=apply,args=(True,),key=root+'add',
-                 disabled=not groups,width='stretch')
-        all_charts.button('Rādīt visos grafikos',on_click=apply,args=(False,True),key=root+'all',
-                          help='Aizstāj gan kopējo, gan atsevišķu grafiku grupu atlasi.',
-                          disabled=not groups,width='stretch')
-        z.button('Notīrīt laukus',on_click=clear,key=root+'clear',type='tertiary',width='stretch')
-
-
-def chart_groups(st,key,q,metric,options,catalog,filters,initial,titles,allowed):
-    """Direct series toggles. A local choice replaces the default, never filters the base."""
+def group_dialog(st,key,options,titles,catalog,filters,q=None,local=None):
+    """Draft inside a dialog. Only a confirmed selection can change chart calculations."""
     root=key+'cut_'
-    local_key=root+'local_'+q
-    defaults=[describe(f) for f in initial if describe(f) in catalog]
-    fields=list(options)
-    if not fields:
-        return []
-    field,choices,more=st.columns([1.15,2.8,.85],vertical_alignment='center')
-    dim=field.selectbox('Salīdzināt pēc',fields,key=root+'axis_'+q,
-                        format_func=lambda k:dimension_title(k,titles),label_visibility='collapsed')
-    with more.popover('Vairāk',width='stretch'):
-        selected=st.multiselect('Grupas šim jautājumam' if not metric['members'] else 'Grupas šim indeksam',
-                                list(catalog),default=defaults if local_key not in st.session_state else None,
-                                key=local_key,format_func=lambda s:option_title(s,catalog,titles),
-                                placeholder='Meklējiet vai pievienojiet grupu')
-        st.caption('Ja šeit nekas nav izvēlēts, izmanto pārskata kopējo atlasi.')
-    selected=[s for s in selected if s in catalog]
-    labels={ALL:ALL,**{f'{dim}: {value}':value for value in options[dim]}}
-    # Keep other series when adding a different characteristic (e.g. age and gender).
-    inherited=[describe(f) for f in filters]
-    effective=selected or (inherited if inherited!=[ALL] else [])
-    active=[s for s in effective if s in labels]
-    signature=sha256(json.dumps([dim,active]).encode()).hexdigest()[:10]
-    widget=root+'toggle_'+q+'_'+signature
-    def update():
-        new=st.session_state[widget]
-        keep=[s for s in effective if s not in labels or s in new]
-        st.session_state[local_key]=keep+[s for s in new if s not in keep]
-    kwargs=dict(default=active,format_func=labels.get,key=widget,on_change=update,label_visibility='collapsed')
-    if len(labels)<=9 and sum(map(len,labels.values()))<=135:
-        with choices.container(key='quick_'+sha256(widget.encode()).hexdigest()[:10]):
-            st.pills('Rādīt grafikā',list(labels),selection_mode='multi',**kwargs)
-    else:
-        choices.multiselect('Rādīt grafikā',list(labels),placeholder='Pievienojiet vienu vai vairākas grupas',**kwargs)
-    if len(allowed)>1:
-        combination_panel(st,key,q,dim,allowed,titles,local_key,selected,filters)
+    state=st.session_state
+    state[root+'serial']=state.get(root+'serial',0)+1
+    draft=root+'draft_'+str(state[root+'serial'])+'_'
+    @st.dialog('Respondentu grupas',width='large')
+    def editor():
+        target=None
+        if q:
+            short=q.split('_')[-1].upper() if q.startswith('barometer_n') else 'šim indeksam'
+            target=st.radio('Kur rādīt?', ['',q],index=int(bool(local)),horizontal=True,key=draft+'scope',
+                            format_func=lambda k:'Tikai '+short if k else 'Visā pārskatā')
+        current=local if target and local else filters
+        ready='Gatavās grupas'
+        create='Veidot grupu'
+        mode=st.segmented_control('Grupu izvēle',[ready,create],default=ready if q else create,
+                                  key=draft+'mode',label_visibility='collapsed',required=True)
+        if mode==ready:
+            names=st.multiselect('Salīdzināt grupas',list(catalog),key=draft+'names_'+(target or 'all'),
+                    default=name_keys(current,catalog) if current!=[{}] else [],
+                    format_func=lambda s:option_title(s,catalog,titles),placeholder='Visi respondenti',
+                    help='Katra izvēle ir atsevišķa grupa. Kombinācijai izvēlieties “Veidot grupu”.')
+            groups=[catalog[x] for x in names] or [{}]
+        else:
+            group_fields=['Tautība' if 'Tautība' in options else 'Tautība (grupēta)',
+                          'Vecuma grupa','Reģions','Dzimums']
+            fields=[k for k in group_fields if k in options]
+            if not fields:fields=list(options)[:4]
+            other=[k for k in options if k not in fields]
+            def field(k):
+                return dimension_title(k,titles)
+            st.caption('Izvēlieties vienu vai vairākas pazīmes. Tukšs lauks neierobežo atlasi.')
+            templates=[k for k,f in catalog.items() if len(f)>1 or any(len(v)>1 for v in f.values())]
+            if templates:
+                def copy_fields():
+                    base=catalog.get(state[draft+'copy'],{})
+                    state[draft+'extra']=[k for k in other if k in base]
+                    for k in options:
+                        if k in base or draft+'by_'+k in state:
+                            state[draft+'by_'+k]=list(base.get(k,[]))
+                st.selectbox('Izmantot grupu kā paraugu', ['']+templates,key=draft+'copy',on_change=copy_fields,
+                             format_func=lambda k:option_title(k,catalog,titles) if k else 'Sākt ar tukšiem laukiem')
+            chosen={}
+            def inputs(keys):
+                for i in range(0,len(keys),2):
+                    for col,k in zip(st.columns(2),keys[i:i+2]):
+                        values=col.multiselect(field(k),options[k],key=draft+'by_'+k,placeholder='Visi')
+                        if values:chosen[k]=values
+            inputs(fields)
+            if other:
+                extra=st.multiselect('Papildu pazīmes',other,format_func=field,key=draft+'extra',
+                                     placeholder='Meklēt un pievienot pazīmi')
+                inputs(extra)
+            many=[k for k,v in chosen.items() if len(v)>1]
+            split=None
+            if many:
+                split=st.radio('Kā salīdzināt?',many+[''],horizontal=True,key=draft+'split',
+                        format_func=lambda k:'Atsevišķi · '+field(k) if k else 'Apvienot vienā grupā')
+                if len(many)>1:
+                    st.caption('Pārējās viena lauka vērtības apvieno, piemēram, 18–24 vai 25–34.')
+            groups=([chosen] if chosen else []) if not split else comparison_groups(
+                 options,split,chosen[split],[f'{k}: {v}' for k,vs in chosen.items() if k!=split for v in vs])
+            choices=['Rādīt tikai izveidotās','Pievienot esošajām']
+            if groups and st.radio('Esošās grupas',choices,horizontal=True,key=draft+'add',
+                       label_visibility='collapsed')==choices[1]:
+                groups=current+groups
+        draft_catalog=group_catalog(options,list(catalog.values())+groups)
+        groups=[draft_catalog[x] for x in name_keys(groups,draft_catalog)]
+        scope='Tikai '+short if target else 'Visi grafiki'
+        if groups:
+            shared,short_names=matrix_labels(groups)
+            names=names_for(groups)
+            swatches=group_colors(names)
+            chips=''.join(f'<span style="background:white;border:1px solid #D4E1EA;padding:6px 11px;border-radius:16px;color:{swatches[n]}">● {escape(short_names.get(n,n))}</span>' for n in names)
+            st.html(f'<div style="font:600 15px/1.5 Arial;color:#183852;background:#EFF5F9;padding:12px 16px;border-radius:10px">'
+                    f'{escape(scope)} · Grupu skaits: {len(groups)}'
+                    + ('<div style="font-weight:400">Kopīgie nosacījumi: '+escape(shared)+'</div>' if shared else '')
+                    +f'<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">{chips}</div></div>')
+        else:
+            st.caption('Šeit būs redzamas izveidotās grupas pirms piemērošanas.')
+        action='Rādīt tikai '+short if target else 'Rādīt visos grafikos'
+        if st.button(action,key=draft+'apply',type='primary',disabled=not groups,width='stretch'):
+            state[root+'pending']=(target,groups)
+            st.rerun()
+    editor()
+
+
+def chart_groups(st,key,q,metric,options,catalog,filters,initial,titles):
+    local_key=key+'cut_local_'+q
+    selected=[v for v in st.session_state.get(local_key,name_keys(initial,catalog)) if v in catalog]
     local=[catalog[x] for x in selected]
+    inherited=name_keys(filters,catalog)
     groups=local or filters
     names=names_for(groups)
     colors=group_colors(names)
-    prefix='Šajā grafikā' if local else 'Visā pārskatā'
+    prefix=('Tikai šim indeksam' if metric['members'] else 'Tikai šim jautājumam') if local else 'Visā pārskatā'
     def remove(label):
         remaining=[s for s in (selected or inherited) if s!=label]
         st.session_state[local_key]=remaining or ([ALL] if inherited!=[ALL] else [])
     def clear():
         st.session_state[local_key]=[]
-    if local:
-        badge,back=st.columns([4,1],vertical_alignment='center')
-        back.button('Atiestatīt',key=root+'undo_'+q,type='tertiary',on_click=clear,
-                    help='Izmantot kopējo atlasi tikai šim grafikam')
-    else:
-        badge=st
-    with badge.container(horizontal=True,vertical_alignment='center',gap='xxsmall'):
+    with st.container(horizontal=True,vertical_alignment='center',gap='xxsmall'):
+        if st.button('Mainīt grupas',key=key+'edit_'+q,icon=':material/tune:'):
+            group_dialog(st,key,options,titles,catalog,filters,q,local)
+        if local:
+            st.button('Kā pārskatā',key=key+'cut_undo_'+q,type='tertiary',on_click=clear)
         st.markdown(prefix+' ·',width='content')
         styles=[]
         for label,name in zip(selected or inherited,names):
@@ -629,7 +653,7 @@ def chart_groups(st,key,q,metric,options,catalog,filters,initial,titles,allowed)
                           f'border:1px solid {color}50!important;border-radius:20px;padding:3px 11px;min-height:30px}}'
                           f'.st-key-{chip} button:hover {{background:{color}22!important;border-color:{color}!important}}')
             st.button('● '+name+'  ×',key=chip,on_click=remove,args=(label,),type='tertiary',
-                      help='Noņemt tikai šo grupu: '+name)
+                      help='Noņemt šajā grafikā: '+name)
         if styles:
             st.html('<style>'+''.join(styles)+'</style>')
     return local
@@ -643,14 +667,19 @@ def explorer(data, key, provide=None, authorize=None, handoff=None):
     titles=data.get('titles',{})
     st.html(f"""<style>
     .st-key-filter_{tag} [data-testid="stVerticalBlock"] {{gap:0.6rem;}}
+    [data-testid="stDialog"]:has([class*="st-key-{key}cut_draft_"]) [data-tag],
+    [data-testid="stDialog"]:has([class*="st-key-{key}cut_draft_"]) button[kind="primary"],
+    .st-key-filter_{tag} button[kind="primary"] {{background:#126678!important;border-color:#126678!important;color:white!important}}
     .st-key-frame_{tag} [data-tag],.st-key-filter_{tag} [data-tag] {{background-color:#156477!important;color:white!important}}
-    .st-key-frame_{tag} button[data-variant="pills"][aria-pressed="true"] {{
+    .st-key-frame_{tag} button[kind="primary"] {{background:#126678!important;border-color:#126678!important}}
+    .st-key-frame_{tag} :is(button[data-variant="pills"][aria-pressed="true"],button[role="radio"][aria-checked="true"]) {{
         background-color:#E4F0F6!important;color:#205775!important;border-color:#427E9F!important}}
+    .st-key-frame_{tag} [role="radio"][aria-checked="true"] p {{color:#185F72!important}}
     </style>""")
     with st.container(border=True,key='filter_'+tag):
         anchor(st,tag,'filters','Atlase visam pārskatam')
         source,indices,choices,manual=choose_scope(st,data,key)
-        filters,catalog,picked,dimensions,allowed=pick_groups(st,data['dimensions'],key,start,titles)
+        filters,catalog,dimensions=pick_groups(st,data['dimensions'],key,start,titles)
         default_view='Kopējais atbilžu sadalījums'
         if len(indices)>1 and any(p for _,p in choices):
             view_key=key+'all_views'
@@ -659,7 +688,7 @@ def explorer(data, key, provide=None, authorize=None, handoff=None):
                 for q,p in choices:
                     if p:
                         st.session_state.pop(key+'view_'+q,None)
-            options=[default_view,'Atbilžu dinamika','Grupas rindās',MATRIX,LINES]
+            options=[default_view,'Atbilžu dinamika','Stabiņi pa periodiem','Grupas rindās',MATRIX,LINES]
             initial=[start.get('views',{}).get(q,default_view) for q,p in choices if p]
             default_view=st.radio('Procentu grafiki visā pārskatā',options,
                                   index=1 if not start else max(range(len(options)),key=lambda i:initial.count(options[i])),
@@ -682,7 +711,6 @@ def explorer(data, key, provide=None, authorize=None, handoff=None):
     with body:
         anchor(st,tag,'results','Kopsavilkums')
         st.caption(method+' · '+dates)
-        st.write(' · '.join(names_for(filters)))
         summary=st.container()
         actions=st.container()
         notice=st.empty()
@@ -697,7 +725,7 @@ def explorer(data, key, provide=None, authorize=None, handoff=None):
                 if m['question']:
                     st.caption(m['question'])
                 initial=start.get('overrides',{}).get(q,[]) if not reset else []
-                local=chart_groups(st,key,q,m,dimensions,catalog,filters,initial,titles,allowed)
+                local=chart_groups(st,key,q,m,dimensions,catalog,filters,initial,titles)
                 if local:
                     overrides[q]=local
                 groups=local or filters
@@ -708,29 +736,38 @@ def explorer(data, key, provide=None, authorize=None, handoff=None):
                 if True in kinds:
                     modes=['Kopējais atbilžu sadalījums']
                     if len(indices)>1:
-                        modes+=['Atbilžu dinamika','Grupas rindās',MATRIX,LINES,'Izvēlētās atbildes dinamika']
+                        modes+=['Atbilžu dinamika','Stabiņi pa periodiem','Grupas rindās',MATRIX,LINES,'Izvēlētās atbildes dinamika']
                     else:
                         modes+=[MATRIX,'Izvēlētās atbildes']
                     default=start.get('views',{}).get(q)
                     default=default if default in modes else modes[-1] if start.get('answers',{}).get(q) else default_view
                     if st.session_state.get(key+'prefer_all'):
                         default=default_view
-                    views[q]=st.radio('Procentu grafiks',modes,horizontal=True,key=key+'view_'+q,format_func=view_label,
-                                      index=modes.index(default),label_visibility='collapsed')
-                    if views[q] in (MATRIX,LINES):
+                    view,detail=st.columns([1,2.4],vertical_alignment='center')
+                    views[q]=view.selectbox('Procentu grafiks',modes,key=key+'view_'+q,format_func=view_label,
+                                            index=modes.index(default))
+                    if views[q]=='Atbilžu dinamika':
+                        prior=start.get('answers',{}).get(q,[]) if start.get('views',{}).get(q)==views[q] else []
+                        focus=detail.pills('Salīdzināt atbildi', ['']+ordered_answers(m['answers']),
+                                 format_func=lambda a:a or 'Visas atbildes',required=True,
+                                 default=prior[0] if prior else '',key=key+'focus_'+q)
+                        if focus:
+                            answers[q]=[focus]
+                    elif views[q] in (MATRIX,LINES):
                         ordered=ordered_answers(m['answers'])
                         prior=start.get('answers',{}).get(q,[]) if start.get('views',{}).get(q) in (MATRIX,LINES) else []
-                        chosen_each=st.multiselect('Atbildes atsevišķi',ordered,key=key+'each_'+q,
+                        chosen_each=detail.multiselect('Atbildes atsevišķi',ordered,key=key+'each_'+q,
                                       default=prior if set(prior)!=set(ordered) else [],
                                       placeholder='Visas atbildes · izvēlieties, lai rādītu tikai dažas',
                                       help='Katra atbilde redzama atsevišķi. Notīriet izvēli, lai redzētu visas.')
                         answers[q]=chosen_each or ordered
                     elif views[q]==modes[-1]:
                         ordered=ordered_answers(m['answers'])
-                        answers[q]=st.multiselect('Atbildes · %',ordered,key=key+'ans_'+q,
+                        answers[q]=detail.multiselect('Atbildes · %',ordered,key=key+'ans_'+q,
                                                   default=(start.get('answers',{}).get(q) if start.get('views',{}).get(q) not in (MATRIX,LINES) else None) or ordered[:1],
                                                   help='Vairāku izvēlēto atbilžu īpatsvari tiek summēti.')
-                for col, percent in zip(st.columns(len(kinds)),kinds):
+                panes=st.container(key='duo_'+tag+'_'+str(i)).columns(len(kinds))
+                for col, percent in zip(panes,kinds):
                     chosen=answers.get(q,[]) if percent else []
                     recent=percent and views[q]==modes[0]
                     if percent and views[q]==modes[-1] and not chosen:
@@ -741,7 +778,8 @@ def explorer(data, key, provide=None, authorize=None, handoff=None):
                     item['labels']=[describe(f) for f in groups]
                     item['row_view']=percent and (views[q]=='Grupas rindās' or (recent and len(groups)>1))
                     item['matrix']=percent and views[q]==MATRIX
-                    if item['matrix']:
+                    item['panels']=percent and views[q]=='Atbilžu dinamika' and not chosen and len(groups)>1
+                    if item['matrix'] or item['panels']:
                         item['groups']=groups
                     if recent:
                         item['title']+=' · '+periods[-1]
@@ -776,7 +814,7 @@ def explorer(data, key, provide=None, authorize=None, handoff=None):
             download_button(st,items,[],method,key+'all_excel',authorize)
             if handoff and items and len(items)==len(choices):
                 handoff(dict(source=source,periods=periods,choices=choices,filters=filters,overrides=overrides,
-                             fields=picked,views=views,answers=answers,manual=manual))
+                             fields=[],views=views,answers=answers,manual=manual))
 
 def switch(st, key, active=False):
     return st.radio('Skats', ['Pārskats', 'Grupu analīze'], horizontal=True, index=int(active),

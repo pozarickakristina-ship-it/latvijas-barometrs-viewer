@@ -148,9 +148,9 @@ def test_interactive_report_gate_and_restricted_fields(store, monkeypatch):
     assert all('rh-cuts' not in h.value for h in at.get('html'))
     at.radio[0].set_value('Grupu analīze').run()
     at.multiselect(key='report_id_cut_groups').set_value(['Grupa: Pirmā','Grupa: Otrā']).run()
-    at.radio(key='report_id_view_q').set_value('Izvēlētās atbildes dinamika').run()
+    at.selectbox(key='report_id_view_q').select('Izvēlētās atbildes dinamika').run()
     assert not at.error and not at.exception and at.get('download_button')
-    assert all('Indekss' not in r.options for r in at.radio)
+    assert all('Indekss' not in r.options for r in [*at.radio,*at.selectbox])
     html = ''.join(h.value for h in at.get('html'))
     assert set(at.dataframe[0].value['%'])=={'50','—'} and 'rh-cuts' not in html
     store.conn.execute("UPDATE rh_report_shares SET revoked_at='now'")

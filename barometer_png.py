@@ -284,28 +284,60 @@ def answer_lines(rows,palette,manual):
     """One scale and one scroll position for all selected answer panels."""
     from trend_display import trend_html,legend
     answers=ordered_answers(r['answer'] for r in rows)
-    panels=[]
-    screen=[]
-    y=0
+    charts=[]
     for answer in answers:
         sub=[r for r in rows if r['answer']==answer]
         chart=trend_html(sub,index=True,colors=palette,observed_only=manual,groups=palette,
                          series_names=list(palette),bounds=(0,100),height=164)
+        charts.append((answer,'#234862',chart))
+    return stacked_panels(charts,legend(palette,palette.values()))
+
+
+def group_distributions(rows,palette,manual,shared='',short=None):
+    """Align the same waves even when a group has no reportable base for a month."""
+    from trend_display import trend_html,legend,months
+    answers=ordered_answers(r['answer'] for r in rows)
+    visible={r['period'] for r in rows if r['value'] is not None}
+    gaps=set(r['period'] for r in rows) if manual else set(months(rows))
+    charts=[]
+    for group,ink in palette.items():
+        sub=[r for r in rows if r['source']==group]
+        chart=trend_html(sub,observed_only=manual,shared_gaps=gaps-visible,height=max(142,len(answers)*26))
+        charts.append(((short or {}).get(group,group),ink,chart))
+    return stacked_panels(charts,legend(answers,[answer_color(a) for a in answers]),shared)
+
+
+def stacked_panels(charts,key,shared=''):
+    panels=[]
+    screen=[]
+    y=0
+    for name,ink,chart in charts:
         root=ET.fromstring(base64.b64decode(IMAGE.search(chart)[1]))
         width=int(root.get('width'))
         height=int(root.get('height'))
-        screen.append(f'<div dir="ltr" style="min-width:{width}px;max-width:{max(width,640)}px;margin:0 auto 6px">'
+        if not screen and shared:
+            for part in textwrap.wrap(shared,width=max(26,width//9)):
+                y+=20
+                panels.append(label(8,y,part,14,True))
+            y+=10
+        minimum=min(width,410) if width<=520 else width
+        screen.append(f'<div dir="ltr" style="min-width:{minimum}px;max-width:{max(width,640)}px;margin:0 auto 6px">'
                       '<div style="background:#EDF3F8;position:sticky;top:0;z-index:1;padding:6px 0">'
-                      '<div style="position:sticky;left:0;width:fit-content;padding:0 10px;color:#234862;font:600 15px Arial">'
-                      f'{escape(answer)}</div></div><img alt="Dinamika pa atbildēm" style="display:block;width:100%;height:auto" '
+                      f'<div style="position:sticky;left:0;width:fit-content;max-width:290px;padding:0 10px;color:{ink};font:600 15px Arial">'
+                      f'{escape(name)}</div></div><img alt="Dinamika · {escape(name)}" style="display:block;width:100%;height:auto" '
                       f'src="data:image/svg+xml;base64,{IMAGE.search(chart)[1]}"></div>')
-        panels.append(f'<rect y="{y}" width="{width}" height="29" rx="4" fill="#EDF3F8"/>')
-        panels.append(f'<text x="{width-12}" y="{y+20}" text-anchor="end" fill="#234862" font-weight="bold" font-size="15">{escape(answer)}</text>')
-        root.set('y',str(y+32))
+        parts=textwrap.wrap(name,width=max(25,width//10))
+        band=10+19*len(parts)
+        panels.append(f'<rect y="{y}" width="{width}" height="{band}" rx="4" fill="#EDF3F8"/>')
+        for i,part in enumerate(parts):
+            panels.append(label(10,y+20+i*19,part,15,True,ink))
+        root.set('y',str(y+band+3))
         panels.append(ET.tostring(root,encoding='unicode'))
-        y+=height+39
+        y+=height+band+10
     svg=f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{y}" viewBox="0 0 {width} {y}" font-family="Arial">'+''.join(panels)+'</svg>'
-    footer=legend(palette,palette.values())+'<small>'+NOTE+'</small>'
+    footer=key+'<small>'+NOTE+'</small>'
     display=('<div dir="rtl" style="overflow:auto;max-height:510px;scrollbar-color:#879BAC #EDF2F6" tabindex="0">'
              +''.join(screen)+'</div>'+footer)
+    if shared:
+        display=f'<div style="font:14px/1.6 Arial;color:#294961;margin-bottom:6px">{escape(shared)}</div>'+display
     return display,'<img src="data:image/svg+xml;base64,'+base64.b64encode(svg.encode()).decode()+'">'+footer
